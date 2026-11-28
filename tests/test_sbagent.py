@@ -118,6 +118,26 @@ q = A.query_traffic({"start": H, "end": H + 7200, "group": "month"})
 check(len(q["rows"]) == 1 and re.match(r"^\d{4}-\d{2}$", q["rows"][0]["key"]), "group by month")
 q = A.query_traffic({"start": H, "end": H + 7200, "group": "ip_inbound"})
 check(any(" · vless/vless-sb" in r["key"] for r in q["rows"]), "group by ip + protocol")
+# 完整分组可复用合计，截断分组仍必须汇总整个筛选集合。
+original_db_connect = A.db_connect
+traffic_queries = []
+def traced_db_connect():
+    connection = original_db_connect()
+    connection.set_trace_callback(traffic_queries.append)
+    return connection
+A.db_connect = traced_db_connect
+try:
+    full = A.query_traffic({"start": H, "end": H + 7200, "group": "ip"})
+    check(not any(sql.startswith("SELECT SUM(up), SUM(down), SUM(conns) FROM traffic") for sql in traffic_queries),
+          "complete traffic groups reuse aggregate sums without a second traffic scan")
+    traffic_queries[:] = []
+    limited = A.query_traffic({"start": H, "end": H + 7200, "group": "ip", "limit": 1})
+    check(limited["matched"] == full["matched"] and len(limited["rows"]) == 1
+          and any(sql.startswith("SELECT SUM(up), SUM(down), SUM(conns) FROM traffic") for sql in traffic_queries),
+          "limited traffic groups preserve full matched totals through a separate aggregate")
+finally:
+    A.db_connect = original_db_connect
+
 # 网卡计数：首次建立基线、增量、重启后计数器归零
 C2 = A.TrafficCollector()
 C2.sample_nic({"eth0": (1000, 500)}, H + 10)
@@ -201,6 +221,45 @@ try:
 finally:
     A.LOG_FILE, A.LOG_BUDGET = old_log, old_budget
 
+# 日志页只需最近 N 条匹配项，统计接口仍保留完整正序筛选。
+original_all_records, original_log_info = A.all_records, A.log_info
+query_fixture = [{"t": time.time() - 7200 + i * 60, "id": str(i),
+                  "src": "127.0.0.1" if i % 4 == 0 else "192.0.2.%d" % (i % 3),
+                  "proto": "vless" if i % 2 == 0 else "vmess", "dst": "example%d.com:443" % (i % 5),
+                  "domain": "DOMAIN.example" if i % 3 == 0 else "", "err": "timeout" if i % 7 == 0 else ""}
+                 for i in range(100)]
+A.all_records = lambda: query_fixture
+A.log_info = lambda: {"enabled": True}
+try:
+    options = [{}, {"ip": "192.0.2."}, {"ipx": "192.0.2.1"}, {"q": "DOMAIN"}, {"q": "absent"},
+               {"proto": "vmess"}, {"err": True}, {"hidelocal": True}, {"hours": 1},
+               {"hours": 1, "q": "example", "hidelocal": True, "proto": "vless"}]
+    for params in options:
+        for limit in (1, 7, 5000):
+            selected = A.filter_recs(query_fixture, params.get("hours"), params.get("ip"), params.get("q"),
+                                     params.get("proto"), bool(params.get("err")), bool(params.get("hidelocal")), params.get("ipx"))
+            expected = [dict(record, time=A.fmt_ts(record["t"])) for record in selected[-limit:][::-1]]
+            page = A.query_logs(dict(params, limit=limit))
+            check(page["records"] == expected and page["matched"] == len(expected) and page["total"] == 100,
+                  "limited log page matches full filtering %s limit=%d" % (params, limit))
+    check(all("time" not in record for record in query_fixture), "log page formatting preserves cached records")
+    class CountedRecords(list):
+        reads = 0
+        def __getitem__(self, key):
+            self.reads += 1
+            return super().__getitem__(key)
+        def __reversed__(self):
+            for record in super().__reversed__():
+                self.reads += 1
+                yield record
+    counted = CountedRecords(query_fixture * 100)
+    A.all_records = lambda: counted
+    page = A.query_logs({"q": "example", "limit": 7})
+    check(len(page["records"]) == 7 and counted.reads == 9,  # 7 条匹配 + first/last 元数据
+          "dense limited log queries stop after the requested matches")
+finally:
+    A.all_records, A.log_info = original_all_records, original_log_info
+
 # ---------------- 4. API permissions / whitelist / ban / reset interval / audit
 conf = {"port": 0, "token": "tok-1234567890abcdef", "path": "/p", "listen": "127.0.0.1", "perms": ["read"], "allow": []}
 srv = A.make_server(conf); port = srv.server_address[1]
@@ -225,6 +284,22 @@ def call(action, params=None, keys=keys):
         return e.code, None
 c, r = call("status")
 check(c == 200 and r["ok"] and r["data"]["api"] is None, "read allowed")
+_original_api = srv.api
+srv.api = A.Api(dict(conf, perms=[]))
+c, r = call("status")
+check(c == 200 and not r["ok"] and not srv.api.perms, "explicit empty API permissions remain disabled")
+check(call("ping")[1]["ok"], "empty permission set preserves the authenticated ping entry")
+srv.api = _original_api
+check(A.Api({"token": "test-default-permissions"}).perms == set(A.PERMS), "legacy API configuration keeps default permissions when the field is absent")
+A.write(A.API_CONF, json.dumps(dict(conf, perms=[])))
+check(A.api_public()["perms"] == [], "public API information reports explicit empty permissions")
+os.remove(A.API_CONF)
+try:
+    urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:%d/" % port, method="HEAD"))
+    check(False, "HEAD uses the normal 404 response")
+except urllib.error.HTTPError as _head:
+    check(_head.code == 404 and _head.read() == b"" and int(_head.headers["Content-Length"]) > 0,
+          "HEAD returns normal 404 headers without a response body")
 c, r = call("links")
 check(c == 200 and not r["ok"] and "权限不足" in r["error"], "links denied without links perm")
 c, r = call("reset", {"items": "uuid"})
@@ -278,6 +353,89 @@ api2.nonces["old"] = time.time() - 700
 api2.nonces["new"] = time.time()
 api2.check_replay({"ts": time.time(), "nonce": "n" * 16})
 check("old" not in api2.nonces and "new" in api2.nonces, "expired nonces pruned")
+# 配置错误保留管理员指定的监听范围，默认双栈在缺少 IPv6 时兼容 IPv4。
+from unittest.mock import Mock, patch
+_raw_headers = A.io.BytesIO(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\nnormal-body")
+_header_connection = Mock()
+_header_reader = A.HeaderReader(_raw_headers, _header_connection, time.monotonic() + 30, 10)
+_header_buffer = A.io.BufferedReader(_header_reader)
+check(_header_buffer.readline() == b"GET / HTTP/1.0\r\n"
+      and _header_buffer.readline() == b"Host: localhost\r\n" and _header_buffer.readline() == b"\r\n",
+      "header budget reader preserves standard buffered HTTP lines")
+_header_reader.deadline = None
+check(_header_buffer.read1() == b"normal-body" and _header_connection.settimeout.call_args[0][0] == 10,
+      "header budget reader preserves prefetched request-body bytes")
+_header_buffer.close()
+_header_buffer.close()
+check(_raw_headers.closed and _header_reader.closed, "closing the buffered reader releases the underlying header stream")
+_raw_headers = A.io.BytesIO(b"normal")
+_header_connection = Mock()
+_header_reader = A.HeaderReader(_raw_headers, _header_connection, time.monotonic() - 1, 10)
+try:
+    _header_reader.readinto(bytearray(8))
+    check(False, "expired header budget must be reported")
+except TimeoutError:
+    check(_raw_headers.tell() == 0 and not _header_connection.settimeout.called,
+          "expired header budget stops before reading the underlying stream")
+_header_reader.close()
+_parsed_handler = A.Handler.__new__(A.Handler)
+_parsed_handler.header_reader = Mock(deadline=time.monotonic() + 10)
+_parsed_handler.connection = Mock()
+with patch.object(A.BaseHTTPRequestHandler, "parse_request", return_value=True):
+    check(_parsed_handler.parse_request() is True and _parsed_handler.header_reader.deadline is None
+          and _parsed_handler.connection.settimeout.call_args[0][0] == A.Handler.timeout,
+          "completed standard header parsing clears its budget before normal body handling")
+with patch.object(A, "Server6", side_effect=OSError(A.errno.EAFNOSUPPORT, "IPv6 unavailable")), patch.object(A, "Server") as _ipv4:
+    A.make_server(dict(conf, listen="::"))
+    check(_ipv4.call_args[0][0] == ("0.0.0.0", 0), "default dual-stack listener falls back when IPv6 is unavailable")
+for _listen, _code in (("::1", A.errno.EADDRNOTAVAIL), ("::", A.errno.EADDRINUSE)):
+    with patch.object(A, "Server6", side_effect=OSError(_code, "configured listener unavailable")), patch.object(A, "Server") as _ipv4:
+        try:
+            A.make_server(dict(conf, listen=_listen))
+            check(False, "configured listener error must be reported")
+        except OSError:
+            check(not _ipv4.called, "listener failure preserves configured scope: " + _listen)
+_bounded = A.Api({"token": "test-resource-limits"})
+_bounded.MAX_NONCES = 2
+for _number in range(2):
+    _bounded.check_replay({"ts": time.time(), "nonce": "normal-request-%02d" % _number})
+try:
+    _bounded.check_replay({"ts": time.time(), "nonce": "normal-request-02"})
+    check(False, "full replay cache applies backpressure")
+except ValueError:
+    check(len(_bounded.nonces) == 2 and "normal-request-00" in _bounded.nonces,
+          "full replay cache preserves retained request identifiers")
+_bounded.MAX_SOURCES = 2
+for _source in ("192.0.2.1", "192.0.2.2", "192.0.2.3"):
+    _bounded.record_fail(_source, "normal failure accounting test")
+check(len(_bounded.fails) == 2 and "192.0.2.2" in _bounded.fails and "192.0.2.3" in _bounded.fails,
+      "failure source accounting remains bounded and retains recent entries")
+_bounded.BAN_FAILS = 1
+for _source in ("198.51.100.1", "198.51.100.2", "198.51.100.3"):
+    _bounded.record_fail(_source, "normal ban accounting test")
+check(len(_bounded.banned) == 2, "temporary ban accounting has a fixed source capacity")
+_audit_path, _audit_limit = A.API_LOG, A.API_LOG_MAX_BYTES
+A.API_LOG = os.path.join(SB, "audit-regression.log")
+_audit_threads = [threading.Thread(target=A.api_log, args=({"ip": "127.0.0.1", "action": "normal-audit-%d" % i, "ok": True},)) for i in range(40)]
+for _thread in _audit_threads:
+    _thread.start()
+for _thread in _audit_threads:
+    _thread.join()
+check(len(A.api_log_read({"lines": 100})["entries"]) == 40, "concurrent audit writes retain complete JSON records")
+A.API_LOG_MAX_BYTES = 512
+with open(A.API_LOG, "w", encoding="utf-8") as _audit:
+    for _number in range(20):
+        _audit.write(json.dumps({"action": "legacy-audit-%d" % _number, "ok": True}) + "\n")
+with patch.object(A, "read", side_effect=AssertionError("whole-file read is not needed")):
+    _audit_rows = A.api_log_read({"lines": 100})["entries"]
+check(0 < len(_audit_rows) < 20 and _audit_rows[0]["action"] == "legacy-audit-19",
+      "audit history reads only the configured byte-bounded tail")
+open(A.API_LOG, "w").close()
+for _number in range(20):
+    A.api_log({"ip": "127.0.0.1", "action": "normal-rotation-%d" % _number, "ok": True})
+check(os.path.getsize(A.API_LOG) <= 512 and os.path.getsize(A.API_LOG + ".1") <= 512,
+      "audit rotation keeps current and previous files within the configured byte limit")
+A.API_LOG, A.API_LOG_MAX_BYTES = _audit_path, _audit_limit
 now_t = time.time()
 # 记录时间错开整分钟边界 30 秒：filter_recs 内部用稍后的 time.time() 计算起点，Linux 时钟精度高，正好落在边界的记录会被排除
 recs = [{"t": now_t - 7200 + 30 + i * 60, "src": "1.1.1.%d" % (i % 3), "dst": "a.com:443"} for i in range(120)]
@@ -662,6 +820,10 @@ with _con:
     _con.execute("DELETE FROM nic")
     _con.executemany("INSERT INTO total(hour,up,down) VALUES(?,?,?)", [(_start + i * 3600, 1, 2) for i in range(5001)])
     _con.executemany("INSERT INTO nic(hour,rx,tx) VALUES(?,?,?)", [(_start + i * 3600, 3, 4) for i in range(5001)])
+    _con.executemany("INSERT INTO traffic(hour,src,host,inbound,outbound,up,down,conns) VALUES(?,?,?,?,?,?,?,?)", [
+        (_start, "192.0.2.1", "first.example", "vless", "direct", 17, 19, 1),
+        (_start + 5000 * 3600, "192.0.2.1", "last.example", "vless", "direct", 11, 11, 1),
+    ])
 _con.close()
 _long = A.query_traffic(dict(_params, end=_start + 5001 * 3600, limit=1))
 check(len(_long["buckets"]) == 5000 and _long["truncated"]
@@ -670,6 +832,9 @@ check(len(_long["buckets"]) == 5000 and _long["truncated"]
 check(_long["total"] == {"up": 5001, "down": 10002} and _long["nic"]["sampled"] == 5001
       and _long["nic"]["rx"] == 15003,
       "truncated timeline retains full-window totals and NIC coverage")
+check(_long["matched"] == {"up": 28, "down": 30, "conns": 2}
+      and sum(bucket["up"] for bucket in _long["buckets"]) == 11,
+      "truncated timeline includes traffic from omitted buckets in matched totals")
 _boundary = A.query_traffic(dict(_params, end=_start + 5000 * 3600))
 check(len(_boundary["buckets"]) == 5000 and not _boundary["truncated"], "exactly 5000 UTC hours are complete")
 A.TRAFFIC_DB, A._DB_READY = _old_db, _old_ready

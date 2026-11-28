@@ -16,7 +16,9 @@ import functools
 import gzip
 import hashlib
 import hmac
+import io
 import ipaddress
+import itertools
 import json
 import math
 import os
@@ -43,7 +45,7 @@ try:
 except ImportError:  # 极少数精简系统的 python3 不带 sqlite3，流量统计不可用
     sqlite3 = None
 
-VERSION = "1.4.10"
+VERSION = "1.4.11"
 START_TS = time.time()  # 进程启动时间：重启后拒绝启动前签发的请求（内存中的 nonce 表已清空，防止重放）
 UPDATE_BASE = os.environ.get("SB_UPDATE_BASE", "https://raw.githubusercontent.com/yixuexiaoao/sing-box-yg/main")
 SB_SCRIPT = os.environ.get("SB_SCRIPT", "/usr/bin/sb")
@@ -538,15 +540,19 @@ def _first_since(recs, since):
     return lo
 
 
-def filter_recs(recs, hours=None, ip=None, q=None, proto=None, only_err=False, hide_local=False, ip_exact=None):
+def filter_recs(recs, hours=None, ip=None, q=None, proto=None, only_err=False, hide_local=False, ip_exact=None,
+                tail_limit=None):
     since = time.time() - float(hours) * 3600 if hours else 0
     q = (q or "").lower()
     out = []
-    if since:
-        recs = recs[_first_since(recs, since):]
+    start = _first_since(recs, since) if since else 0
     if not (ip or ip_exact or proto or only_err or hide_local or q):
-        return list(recs)
-    for r in recs:
+        if tail_limit is not None:
+            return recs[max(start, len(recs) - tail_limit):][::-1]
+        return recs[start:]
+    candidates = (recs[start:] if tail_limit is None else
+                  itertools.islice(reversed(recs), len(recs) - start))
+    for r in candidates:
         if since and r["t"] < since:
             continue
         if ip and ip not in r["src"]:
@@ -564,6 +570,8 @@ def filter_recs(recs, hours=None, ip=None, q=None, proto=None, only_err=False, h
             if q not in hay:
                 continue
         out.append(r)
+        if tail_limit is not None and len(out) >= tail_limit:
+            break
     return out
 
 
@@ -577,10 +585,10 @@ def log_info():
 
 def query_logs(p):
     recs = all_records()
-    sel = filter_recs(recs, p.get("hours"), p.get("ip"), p.get("q"), p.get("proto"),
-                      bool(p.get("err")), bool(p.get("hidelocal")), p.get("ipx"))
     limit = max(1, min(int(p.get("limit") or 200), 5000))
-    sel = [dict(r, time=fmt_ts(r["t"])) for r in sel[-limit:][::-1]]  # 复制：缓存的记录被多个请求线程共享，不能就地修改
+    sel = filter_recs(recs, p.get("hours"), p.get("ip"), p.get("q"), p.get("proto"),
+                      bool(p.get("err")), bool(p.get("hidelocal")), p.get("ipx"), tail_limit=limit)
+    sel = [dict(r, time=fmt_ts(r["t"])) for r in sel]  # 复制：缓存的记录被多个请求线程共享，不能就地修改
     info = log_info()
     info.update(records=sel, matched=len(sel), total=len(recs),
                 first=fmt_ts(recs[0]["t"]) if recs else "", last=fmt_ts(recs[-1]["t"]) if recs else "")
@@ -1563,7 +1571,12 @@ def query_traffic(p):
             rows = con.execute("SELECT %s AS k, SUM(up) AS up, SUM(down) AS down, SUM(conns), COUNT(DISTINCT src),"
                                " COUNT(DISTINCT host), MIN(hour), MAX(hour) FROM traffic WHERE %s GROUP BY k ORDER BY %s LIMIT ?"
                                % (key, w, order), args + [limit]).fetchall()
-        m = con.execute("SELECT SUM(up), SUM(down), SUM(conns) FROM traffic WHERE " + w, args).fetchone()
+        grouped = buckets if timeline else rows
+        if len(grouped) < (5001 if timeline else limit):
+            # 完整分组已经覆盖筛选集合，合计直接复用，避免再次扫描 traffic。
+            m = tuple(sum(row[col] or 0 for row in grouped) for col in (1, 2, 3))
+        else:
+            m = con.execute("SELECT SUM(up), SUM(down), SUM(conns) FROM traffic WHERE " + w, args).fetchone()
         t = con.execute("SELECT SUM(up), SUM(down) FROM total WHERE hour >= ? AND hour < ?", (start, end)).fetchone()
         n = con.execute("SELECT SUM(rx), SUM(tx), COUNT(*) FROM nic WHERE hour >= ? AND hour < ?", (start, end)).fetchone()
         n0 = con.execute("SELECT MIN(hour) FROM nic").fetchone()
@@ -2073,6 +2086,14 @@ PERMS = ("read", "links", "manage")
 ALL_PERMS = PERMS + ("upgrade",)
 
 
+def api_permissions(conf):
+    """兼容缺少权限字段的旧配置，显式空列表保持禁用权限。"""
+    perms = conf.get("perms", PERMS)
+    if not isinstance(perms, (list, tuple)) or any(p not in ALL_PERMS for p in perms):
+        raise ValueError("API 权限配置无效")
+    return list(perms)
+
+
 def params_rev():
     """节点参数版本：任一分享链接文件变化（重置/改端口/改域名等）即变化，不含链接内容本身。"""
     h = hashlib.sha256()
@@ -2082,23 +2103,51 @@ def params_rev():
     return h.hexdigest()[:16]
 MUTATING = {"reset", "restart", "logon", "logoff", "trafficon", "trafficoff", "trafficpurge", "logprune", "clearlog", "upgrade", "coreupgrade", "logpolicy", "schedule", "leakconf", "trafficconf"}
 QUIET = {"ping", "status", "logs", "stats", "peers", "rawlog", "traffic", "apilog"}  # 高频只读动作不写审计日志
+API_LOG_LOCK = threading.Lock()
+API_LOG_MAX_BYTES = 2 * 1024 * 1024
+
+
+def audit_value(value):
+    if isinstance(value, str):
+        return value[:200]
+    if isinstance(value, (bool, int)) or isinstance(value, float) and math.isfinite(value):
+        return value
+    return None
 
 
 def api_log(entry):
-    entry["time"] = fmt_ts(time.time())
+    record = {"time": fmt_ts(time.time()), "ip": str(entry.get("ip", ""))[:64],
+              "action": str(entry.get("action", ""))[:64], "ok": bool(entry.get("ok")),
+              "error": str(entry.get("error", ""))[:200]}
+    params = entry.get("params")
+    if isinstance(params, dict):
+        record["params"] = {}
+        for key in ("items", "mode", "start", "end", "days"):
+            if key in params:
+                value = params[key]
+                values = value[:16] if isinstance(value, list) else [value]
+                clean = [audit_value(v) for v in values]
+                record["params"][key] = clean if isinstance(value, list) else clean[0]
+    line = (json.dumps(record) + "\n").encode("ascii")
     try:
-        if os.path.exists(API_LOG) and os.path.getsize(API_LOG) > 2 * 1024 * 1024:
-            os.replace(API_LOG, API_LOG + ".1")
-        with open(API_LOG, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        with API_LOG_LOCK:
+            if os.path.exists(API_LOG) and os.path.getsize(API_LOG) + len(line) > API_LOG_MAX_BYTES:
+                os.replace(API_LOG, API_LOG + ".1")
+            with open(API_LOG, "ab") as f:
+                f.write(line)
     except OSError:
         pass
 
 
 def api_log_read(p):
     n = max(1, min(int(p.get("lines") or 200), 2000))
-    lines = collections.deque(read(API_LOG).splitlines(), maxlen=n)
-    return {"entries": [e for e in (load_json_str(l) for l in reversed(lines)) if e]}
+    try:
+        with API_LOG_LOCK:
+            data = _log_tail(API_LOG, API_LOG_MAX_BYTES)
+    except OSError:
+        data = b""
+    lines = collections.deque(data.decode("utf-8", "replace").splitlines(), maxlen=n)
+    return {"entries": [e for e in (load_json_str(l) for l in reversed(lines)) if isinstance(e, dict)]}
 
 
 def parse_nets(nets):
@@ -2142,18 +2191,20 @@ def fail_key(ip):
 class Api(object):
     BAN_FAILS = 10       # 10 分钟内认证失败次数
     BAN_SECONDS = 3600
+    MAX_SOURCES = 10000
+    MAX_NONCES = 100000
 
     def __init__(self, conf):
         self.conf = conf
         self.keys = derive_keys(conf["token"])
         self.path = conf.get("path") or "/api"
-        self.perms = set(conf.get("perms") or PERMS)
+        self.perms = set(api_permissions(conf))
         self.allow = list(conf.get("allow") or [])
         self._nets = (None, [])  # (对应的 allow 列表, 预解析的网段)：避免每个请求重复解析白名单
         self.reset_interval = int(conf.get("reset_interval", 600))
         self.nonces = collections.OrderedDict()  # nonce -> 收到时间，按插入顺序即时间顺序
-        self.fails = {}
-        self.banned = {}
+        self.fails = collections.OrderedDict()
+        self.banned = collections.OrderedDict()
         self.lock = threading.Lock()
 
     def permitted_ip(self, ip):
@@ -2178,14 +2229,18 @@ class Api(object):
         now = time.time()
         key = fail_key(ip)
         with self.lock:
+            if key not in self.fails and len(self.fails) >= self.MAX_SOURCES:
+                self.fails.popitem(last=False)
             lst = [t for t in self.fails.get(key, []) if now - t < 600] + [now]
             self.fails[key] = lst
+            self.fails.move_to_end(key)
             if len(lst) >= self.BAN_FAILS:
+                if key not in self.banned and len(self.banned) >= self.MAX_SOURCES:
+                    self.banned.popitem(last=False)
                 self.banned[key] = now + self.BAN_SECONDS
+                self.banned.move_to_end(key)
                 self.fails.pop(key, None)
                 api_log({"ip": key, "action": "-", "ok": False, "error": "认证失败过多，封禁%d分钟" % (self.BAN_SECONDS // 60)})
-            if len(self.fails) > 10000:
-                self.fails.clear()
 
     def cleanup(self):
         """由后台线程定期调用：清理过期封禁与失败记录，避免大量不同来源长期占用内存。"""
@@ -2199,8 +2254,9 @@ class Api(object):
     def check_replay(self, req):
         now = time.time()
         ts = float(req.get("ts", 0))
-        nonce = str(req.get("nonce", ""))
-        if not math.isfinite(ts) or abs(now - ts) > 300 or ts < START_TS - 5 or len(nonce) < 16:
+        nonce = req.get("nonce")
+        if (not math.isfinite(ts) or abs(now - ts) > 300 or ts < START_TS - 5 or
+                not isinstance(nonce, str) or not 16 <= len(nonce) <= 128):
             raise ValueError("expired")
         with self.lock:
             nonces = self.nonces
@@ -2211,19 +2267,23 @@ class Api(object):
                 del nonces[k]
             if nonce in nonces:
                 raise ValueError("replay")
+            if len(nonces) >= self.MAX_NONCES:
+                raise ValueError("request capacity reached")
             self.nonces[nonce] = now
         return nonce
 
     def handle(self, body, ip="-"):
         req = unseal(json.loads(body.decode()), self.keys, max_plaintext=2 * 1024 * 1024)
         nonce = self.check_replay(req)
-        action = str(req.get("action"))
+        action = req.get("action")
+        if not isinstance(action, str) or len(action) > 64:
+            action = ""
         params = req.get("params")
         params = params if isinstance(params, dict) else {}
         try:
             spec = ACTIONS.get(action)
             if spec is None:
-                raise ValueError("未知操作: %s" % action)
+                raise ValueError("未知操作")
             need, fn = spec
             if need and need not in self.perms:
                 raise PermissionError("权限不足：此 Token 未授予 %s 权限（在 VPS 上运行 sb 选 19 修改）" % need)
@@ -2251,12 +2311,57 @@ class Api(object):
         return json.dumps(seal(resp, self.keys)).encode()
 
 
+class HeaderReader(io.RawIOBase):
+    """在标准 HTTP 缓冲读取器的每次底层读取前执行头部总时限。"""
+    def __init__(self, raw, connection, deadline, timeout):
+        super().__init__()
+        self.raw = raw
+        self.connection = connection
+        self.deadline = deadline
+        self.timeout = timeout
+
+    def readable(self):
+        return True
+
+    def readinto(self, buf):
+        if self.closed:
+            raise ValueError("I/O operation on closed file")
+        if self.deadline is not None:
+            left = self.deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("read headers timeout")
+            self.connection.settimeout(left if self.timeout is None else min(left, self.timeout))
+        return self.raw.readinto(buf)
+
+    def close(self):
+        if not self.closed:
+            try:
+                self.raw.close()
+            finally:
+                super().close()
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 10
+    rbufsize = 0  # 由 HeaderReader 包装标准 SocketIO，再交给 BufferedReader 解析
+    HEADER_DEADLINE = 15
     BODY_DEADLINE = 15  # 读取整个请求体的总时限（秒）：防止慢速滴灌占满并发连接
     protocol_version = "HTTP/1.0"
     server_version = "nginx"
     sys_version = ""
+
+    def setup(self):
+        super().setup()
+        self.header_reader = HeaderReader(self.rfile, self.connection,
+                                          time.monotonic() + self.HEADER_DEADLINE, self.timeout)
+        self.rfile = io.BufferedReader(self.header_reader)
+
+    def parse_request(self):
+        try:
+            return super().parse_request()
+        finally:
+            self.header_reader.deadline = None
+            self.connection.settimeout(self.timeout)
 
     def log_message(self, fmt, *args):
         pass
@@ -2267,7 +2372,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def do_GET(self):
         self.reply(404, b"<html><body><h1>404 Not Found</h1></body></html>")
@@ -2293,8 +2399,12 @@ class Handler(BaseHTTPRequestHandler):
         ip = norm_ip(self.client_address[0])
         if not api.permitted_ip(ip):
             return self.do_GET()
+        lengths = self.headers.get_all("Content-Length", [])
+        if len(lengths) != 1 or self.headers.get_all("Transfer-Encoding"):
+            api.record_fail(ip, "framing")
+            return self.do_GET()
         try:
-            n = int(self.headers.get("Content-Length") or 0)
+            n = int(lengths[0])
         except ValueError:
             n = 0
         if self.path != api.path or n <= 0 or n > 2 * 1024 * 1024:
@@ -2309,7 +2419,6 @@ class Handler(BaseHTTPRequestHandler):
             out = api.handle(body, ip)
         except Exception as e:
             api.record_fail(ip, str(e))
-            sys.stderr.write("sbagent: reject %s: %s\n" % (ip, e))
             return self.do_GET()
         self.reply(200, out, "application/json")
 
@@ -2349,17 +2458,20 @@ class Server6(Server):
 
 
 def make_server(conf):
+    api = Api(conf)
     host = conf.get("listen") or "::"
     port = int(conf["port"])
     srv = None
     if ":" in host:
         try:
             srv = Server6((host, port), Handler)
-        except OSError:
+        except OSError as e:
+            if host != "::" or e.errno not in (errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT, errno.EADDRNOTAVAIL):
+                raise
             host = "0.0.0.0"
     if srv is None:
         srv = Server((host, port), Handler)
-    srv.api = Api(conf)
+    srv.api = api
     return srv
 
 
@@ -2372,6 +2484,7 @@ def serve():
         os.chmod(SB_DIR, 0o700)  # 目录内有 Reality 私钥、API Token 等，禁止其他本地用户读取
     except OSError:
         pass
+    srv = make_server(conf)
     migrate_rotation_cron()
     LOG_INDEX = LogIndex()
     if sqlite3 is not None:
@@ -2392,10 +2505,9 @@ def serve():
                     purge_traffic({"days": traffic_conf().get("retain_days", 90)})
             except Exception as e:
                 sys.stderr.write("sbagent janitor: %s\n" % e)
-    srv = make_server(conf)
     threading.Thread(target=janitor, daemon=True).start()
-    sys.stderr.write("sbagent %s API listening on %s:%s%s\n" % (VERSION, conf.get("listen") or "::",
-                                                              conf["port"], srv.api.path))
+    sys.stderr.write("sbagent %s API listening on %s:%s%s\n" % (VERSION, srv.server_address[0],
+                                                              srv.server_address[1], srv.api.path))
     srv.serve_forever()
 
 
@@ -2468,7 +2580,7 @@ def api_public():
     conf = load_json(API_CONF, None)
     if not conf:
         return None
-    return {"perms": conf.get("perms") or list(PERMS), "allow": conf.get("allow") or [],
+    return {"perms": api_permissions(conf), "allow": conf.get("allow") or [],
             "reset_interval": conf.get("reset_interval", 600)}
 
 
@@ -2549,7 +2661,7 @@ def api_info():
     # 不再回退为主机名：主机名在公网上无法解析，Worker 会连接失败（Stream was cancelled）
     host = _public_ip(read(os.path.join(SB_DIR, "server_ip.log"))) or detect_public_ip() or "请填写服务器公网IP"
     return {"name": socket.gethostname(), "host": host, "port": conf["port"], "path": conf.get("path", "/api"),
-            "token": conf["token"], "running": svc_active("sbagent"), "perms": conf.get("perms") or list(PERMS),
+            "token": conf["token"], "running": svc_active("sbagent"), "perms": api_permissions(conf),
             "allow": conf.get("allow") or [], "reset_interval": conf.get("reset_interval", 600)}
 
 
