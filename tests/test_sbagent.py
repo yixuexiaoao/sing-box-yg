@@ -155,6 +155,9 @@ open(os.path.join(SB, "vl_reality.txt"), "w").write("vless://new@1.1.1.1:1#x\n")
 check(A.params_rev() != rev1, "params revision changes when link files change")
 
 # ---------------- 2. enable/disable clash api in config
+saved_restart, saved_health = A.svc_restart, A._sleep_active
+A.svc_restart = lambda _name: (0, "")
+A._sleep_active = lambda: True
 before = {f: open(os.path.join(SB, f)).read() for f in A.CONF_NAMES}
 res = A.set_traffic(True)
 for f in A.CONF_NAMES:
@@ -167,6 +170,74 @@ A.set_traffic(True)
 check(open(os.path.join(SB, "sb.json")).read().count("clash_api") == 1, "enable idempotent")
 A.set_traffic(False)
 check(all(open(os.path.join(SB, f)).read() == before[f] for f in A.CONF_NAMES), "disable restores original")
+
+# sing-box 1.14 配置可以同时含 Schema、缓存和原生 API；只修改 Clash 采集配置。
+active_config = os.path.join(SB, "sb.json")
+modern = """// optional editor metadata
+{
+  "$schema": "https://sing-box.sagernet.org/schema.json",
+  /* preserve native service and DNS cache options */
+  "services": [{"type":"api","tag":"native","listen":"127.0.0.1","listen_port":19090,
+                "secret":"native-fixture","dashboard":false}],
+  "experimental": {
+    "cache_file": {"enabled":true,"store_dns":true}, // 1.14 cache
+  },
+}
+"""
+A.write(active_config, modern)
+modern_cfg = A.load_sbjson()
+check(modern_cfg.get("$schema", "").startswith("https://") and modern_cfg["experimental"]["cache_file"]["store_dns"],
+      "1.14 JSONC preserves Schema URL, comments and trailing commas")
+check(A.set_traffic(True)["enabled"], "managed Clash can coexist with the 1.14 cache file and native service")
+with_clash = A.read(active_config)
+clash_cfg = A.load_sbjson()
+core_apis = A.status()["core_apis"]
+check(with_clash.count("\n") == modern.count("\n") and clash_cfg["services"] == modern_cfg["services"] and
+      clash_cfg["experimental"]["cache_file"] == modern_cfg["experimental"]["cache_file"],
+      "traffic switch preserves line layout, custom cache and native API")
+check(core_apis == {"clash_configured": True, "native_configured": True},
+      "status lists both configured core interfaces without their credentials")
+check(not A.set_traffic(False)["enabled"] and A.read(active_config) == modern,
+      "disabling managed traffic restores the original 1.14 JSONC text")
+custom = modern.replace('"experimental": {', '"experimental": {\n    "clash_api":{"external_controller":"127.0.0.1:19100","secret":"custom-fixture"},')
+A.write(active_config, custom)
+saved_configs = {path: A.read(path) for path in A.conf_paths()}
+try:
+    A.set_traffic(True)
+    check(False, "custom Clash configuration is preserved")
+except RuntimeError as e:
+    check("自定义 Clash API" in str(e) and all(A.read(path) == text for path, text in saved_configs.items()),
+          "custom Clash configuration and templates are preserved")
+check(not A.traffic_info()["enabled"] and A.status()["core_apis"]["clash_configured"],
+      "operator Clash setup is indicated separately from managed sampling")
+
+empty_experimental = '{"experimental":{}}'
+managed = A.managed_clash(A.traffic_conf())
+check(A.edit_clash(A.edit_clash(empty_experimental, managed, True), managed, False) == empty_experimental,
+      "traffic switch preserves a preexisting empty experimental object")
+modern_crlf = modern.replace("\n", "\r\n")
+A.write(active_config, modern_crlf)
+check(A.set_traffic(True)["enabled"] and not A.set_traffic(False)["enabled"] and
+      open(active_config, "rb").read() == modern_crlf.encode(),
+      "traffic switch preserves CRLF and restores JSONC exactly")
+saved_clash = A.CLASH_CONF
+saved_configs = {path: open(path, "rb").read() for path in A.conf_paths()}
+for prior in (None, '{"retain_days":45}'):
+    A.CLASH_CONF = os.path.join(T, "rollback-clash.json")
+    if prior is not None:
+        A.write(A.CLASH_CONF, prior, 0o600)
+    restarts = [(1, "fixture start failure"), (0, "")]
+    A.svc_restart = lambda _name: restarts.pop(0)
+    try:
+        A.set_traffic(True)
+        check(False, "failed capture restart restores original config and sidecar")
+    except RuntimeError as e:
+        check("已恢复原配置" in str(e) and not restarts and A.read(A.CLASH_CONF, None) == prior and
+              all(open(path, "rb").read() == data for path, data in saved_configs.items()),
+              "failed capture restart restores original config and sidecar")
+A.CLASH_CONF = saved_clash
+A.svc_restart, A._sleep_active = saved_restart, saved_health
+A.write(active_config, before["sb.json"])
 
 # ---------------- 3. log archives / policy / prune
 L = A.LOG_FILE
@@ -582,8 +653,66 @@ resp = c.recv(100)
 c.close()
 check(resp.startswith(b"HTTP/1.0 404"), "server serves again after held connections close")
 srv2.shutdown()
-# ---------------- 8. 远程升级 sing-box 内核（需要可执行的假内核，仅在 Linux 上运行）
+# ---------------- 8. 远程升级 sing-box 内核
 check(A.ACTIONS["coreupgrade"][0] == "upgrade", "core upgrade needs the separate upgrade permission")
+check(os.path.basename(A.core_upgrade_config("1.14.5", "1.14.6")) == "sb.json" and
+      os.path.basename(A.core_upgrade_config("1.13.21", "1.14.6")) == "sb.json" and
+      os.path.basename(A.core_upgrade_config("", "1.14.6")) == "sb.json",
+      "modern core changes and unknown source version validate active configuration")
+check(os.path.basename(A.core_upgrade_config("1.10.7", "1.14.6")) == "sb11.json" and
+      os.path.basename(A.core_upgrade_config("1.14.6", "1.10.7")) == "sb10.json",
+      "crossing the legacy core boundary still checks the appropriate template")
+import io as _core_io, tarfile as _core_tar
+from unittest.mock import patch as _patch
+
+
+def core_fixture_package(url, _limit):
+    version = url.split("/")[-2][1:]
+    name = "sing-box-%s-linux-amd64/sing-box" % version
+    body = ("sing-box version " + version + "\n").encode()
+    output = _core_io.BytesIO()
+    with _core_tar.open(fileobj=output, mode="w:gz") as archive:
+        entry = _core_tar.TarInfo(name)
+        entry.size = len(body)
+        archive.addfile(entry, _core_io.BytesIO(body))
+    return output.getvalue()
+
+
+with tempfile.TemporaryDirectory(dir=T) as core_dir:
+    core_bin = os.path.join(core_dir, "sing-box")
+    core_config = os.path.join(core_dir, "sb.json")
+    A.write(core_bin, "sing-box version 1.14.5\n")
+    A.write(core_config, modern)
+    A.write(os.path.join(core_dir, "sb10.json"), '{"inbounds":[]}')
+    A.write(os.path.join(core_dir, "sb11.json"), '{"inbounds":[]}')
+    core_checked = []
+    core_restarts = []
+
+    def core_run(args, **kwargs):
+        if args[1] == "version":
+            return 0, A.read(args[0])
+        core_checked.append(args[-1])
+        return 0, ""
+
+    def core_restart(_name):
+        return core_restarts.pop(0) if core_restarts else (0, "")
+
+    with _patch.object(A, "SB_DIR", core_dir), _patch.object(A, "SB_BIN", core_bin), \
+            _patch.object(A, "core_arch", return_value="amd64"), _patch.object(A, "http_get", side_effect=core_fixture_package), \
+            _patch.object(A, "runs", side_effect=core_run), _patch.object(A, "svc_restart", side_effect=core_restart), \
+            _patch.object(A, "svc_active", return_value=True), _patch.object(A, "_sleep_active", return_value=True):
+        upgraded = A.do_core_upgrade({"version": "1.14.6"})
+        check(upgraded["to"] == "1.14.6" and core_checked == [core_config] and A.read(core_config) == modern and
+              A.read(os.path.join(upgraded["backup"], "sb.json")) == modern,
+              "1.14.5 to 1.14.6 checks and keeps the active config, including its Schema and native API")
+        core_restarts[:] = [(1, "simulated restart failure"), (0, "")]
+        try:
+            A.do_core_upgrade({"version": "1.14.7"})
+            check(False, "reported restart failure restores the prior core")
+        except RuntimeError as e:
+            check("已恢复为 1.14.6" in str(e) and "1.14.6" in A.read(core_bin) and A.read(core_config) == modern,
+                  "reported restart failure restores the prior core and keeps its config")
+
 check(all(A.core_version_allowed(v) for v in ("1.4.5", "1.5.0-rc.5", "1.10.7", "1.13.0-beta.1")),
       "fixed and later core versions accepted")
 for affected in ("1.4.4", "1.4.5-rc.1", "1.5.0-beta.1", "1.5.0-rc.4"):
@@ -601,6 +730,7 @@ for bad in ("../../x", "1.2.3;id", "1.2", "latest2", "http://x/1.2.3"):
         pass
 else:
     check(True, "core upgrade rejects malformed versions (no URLs/paths/shell)")
+# 额外执行真实可执行的模拟内核，覆盖 Linux 文件权限与检查命令。
 if os.name != "nt" and A.core_arch():
     import tarfile, io as _io, http.server as _hs2
     cpu = A.core_arch()

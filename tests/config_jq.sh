@@ -31,5 +31,25 @@ t "merged $f" "${sbj[$i]}" "$(j "$f")"
 i=$((i+1))
 done <<< "$fields"
 t "merged field count" "${#sbj[@]}" "$i"
+source <(sed -n '/^sb_share_json(){/,/^}/p' "$(dirname "$0")/../sb.sh")
+share=$(sb_share_json - <<'JSONC'
+{
+  // Keep the Schema URL unchanged.
+  "$schema": "https://sing-box.sagernet.org/schema.json",
+  /* Also keep strings containing comment markers
+     and escaped quotes. */
+  "text": "quote: \" // keep",
+  "inbounds": [{"listen_port": 12345,},],
+}
+JSONC
+)
+t "share config keeps Schema URL" "$(jq -r '."$schema"' <<< "$share")" "https://sing-box.sagernet.org/schema.json"
+t "share config keeps escaped quotes and slashes" "$(jq -r .text <<< "$share")" 'quote: " // keep'
+t "share config allows trailing commas" "$(jq -r '.inbounds[0].listen_port' <<< "$share")" "12345"
+if sb_share_json - <<< '{"inbounds":[' >/dev/null 2>&1; then
+    t "share config rejects malformed JSONC" "accepted" "rejected"
+else
+    t "share config rejects malformed JSONC" "rejected" "rejected"
+fi
 echo "FAILS: $fails"
 exit $((fails > 0))

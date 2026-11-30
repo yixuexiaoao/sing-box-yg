@@ -149,6 +149,8 @@ jobs:
           # 0b) 本机授予 upgrade 后，经 API 切换到另一个真实的 sing-box 正式版，再切回最新版
           sudo python3 /etc/s-box/sbagent.py apiset --perms read,links,manage,upgrade > /dev/null
           sleep 4
+          sudo sed -i '1i// sbagent core compatibility fixture' /etc/s-box/sb.json
+          active_config=$(sudo sha256sum /etc/s-box/sb.json)
           cur=$(sudo /etc/s-box/sing-box version | awk '/version/{print $NF}')
           target=$(curl -s https://data.jsdelivr.com/v1/package/gh/SagerNet/sing-box | jq -r --arg c "$cur" '[.versions[] | select(test("^1[.](1[1-9])[.][0-9]+$")) | select(. != $c)] | .[0]')
           echo "core: $cur -> $target"
@@ -158,6 +160,7 @@ jobs:
           sudo python3 tests/api_client.py coreupgrade '{"version":"latest"}' > /dev/null
           got=$(sudo /etc/s-box/sing-box version | awk '/version/{print $NF}')
           if [[ "$got" != "$cur" ]] || ! systemctl is-active --quiet sing-box; then echo "::error title=coreupgrade::switch back failed core=$got want=$cur"; exit 1; fi
+          if [[ $(sudo sha256sum /etc/s-box/sb.json) != "$active_config" ]]; then echo "::error title=coreupgrade::same-family switching changed the active configuration"; exit 1; fi
           if sudo python3 tests/api_client.py coreupgrade '{"version":"1.2.3;id"}'; then echo "::error title=coreupgrade::malformed version accepted"; exit 1; fi
           # 1) 正常升级：替换文件，由独立的 systemd 单元重启 agent
           sudo SB_UPDATE_BASE=http://127.0.0.1:18765 python3 /etc/s-box/sbagent.py upgrade

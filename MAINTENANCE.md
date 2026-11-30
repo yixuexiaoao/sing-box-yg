@@ -28,6 +28,11 @@
 3. VPS 菜单 7 或面板的「脚本与 agent」更新对应脚本和 API。内核走菜单 8 或单独的内核升级入口。面板远程更新依赖 VPS 预先授予 `upgrade` 权限。若状态还是旧版，先看 agent 服务是否已重启或回滚。
 4. 发布脚本改动时，在 `version` 最前面新增版本和简短说明。agent 有代码改动时更新其 `VERSION`。把影响、实际验证和未核验项记录到 `CHANGELOG.md`，涉及安全时同步更新 `SECURITY.md`。
 
+### sing-box 1.14 与流量采集
+
+- 1.14 提供配置 Schema、`experimental.cache_file.store_dns` 和独立的原生 gRPC API。`sbagent.py status` 的 `core_apis` 字段显示活动配置中是否存在 Clash API 和原生 API，仅反映配置。Clash `/connections` 继续用于 SQLite 代理流量入账。启用 sbagent 的流量采集只添加受管理的本机 Clash 监听，保留缓存和已有原生服务设置。[官方配置 Schema](https://sing-box.sagernet.org/configuration/schema/) · [官方缓存选项](https://sing-box.sagernet.org/configuration/experimental/cache-file/) · [原生 API](https://sing-box.sagernet.org/configuration/service/api/)
+- sbagent 1.4.12 的远程同系列换核校验并保留活动 `sb.json`，无需重新生成分享链接。旧版 agent 换核时会用模板替换活动配置。升级前曾修改活动配置时，可对照本次升级在 `/etc/s-box/backup/core-*` 下生成的 `sb.json` 备份。迁移旧 DNS 规则或内联 ACME 前先阅读官方迁移说明，并用目标内核检查配置。[1.14 迁移说明](https://sing-box.sagernet.org/migration/#1140)
+
 ## 联动和验证
 
 - 协议入口为 `sbagent.py` 的 `seal`、`unseal` 和 `Api.handle`。与 Worker 共享 AES-CBC/HMAC 报文、请求时间戳和 nonce。改动作或权限时同步检查两端的 `ACTIONS`，以及 Worker 的 `READ_ACTIONS` 和审计映射。

@@ -1391,10 +1391,24 @@ systemctl start warp-go >/dev/null 2>&1
 fi
 }
 
+sb_share_json(){
+if [[ $# -eq 0 && -n ${sb_share_config:-} ]]; then
+    printf '%s\n' "$sb_share_config"
+    return
+fi
+jq -Rse '
+    def quoted: "(?<quoted>\"(?:\\\\.|[^\"\\\\])*\")";
+    gsub(quoted + "|//[^\\r\\n]*|/\\*[\\s\\S]*?\\*/"; .quoted // "")
+    | gsub(quoted + "|,(?=\\s*[}\\]])"; .quoted // "")
+    | fromjson
+    | select(type == "object")
+' "${1:-/etc/s-box/sb.json}"
+}
+
 result_vl_vm_hy_tu(){
 # sb.json 中用到的字段一次读取（原先每个字段单独运行一次 sed + jq，共15次）；顺序见下方 jq 表达式
 local sbj
-readarray -t sbj < <(sed 's://.*::g' /etc/s-box/sb.json 2>/dev/null | jq -r '[.inbounds[0].users[0].uuid, .inbounds[0].listen_port, .inbounds[0].tls.server_name, .inbounds[0].tls.reality.short_id[0], .inbounds[1].transport.path, .inbounds[1].listen_port, .inbounds[1].tls.enabled, .inbounds[1].tls.server_name, .inbounds[2].listen_port, .inbounds[2].tls.key_path, .inbounds[3].listen_port, .inbounds[3].tls.key_path, .inbounds[4].listen_port, .inbounds[4].tls.key_path] | .[] | tostring' 2>/dev/null)
+readarray -t sbj < <(sb_share_json | jq -r '[.inbounds[0].users[0].uuid, .inbounds[0].listen_port, .inbounds[0].tls.server_name, .inbounds[0].tls.reality.short_id[0], .inbounds[1].transport.path, .inbounds[1].listen_port, .inbounds[1].tls.enabled, .inbounds[1].tls.server_name, .inbounds[2].listen_port, .inbounds[2].tls.key_path, .inbounds[3].listen_port, .inbounds[3].tls.key_path, .inbounds[4].listen_port, .inbounds[4].tls.key_path] | .[] | tostring' 2>/dev/null)
 if [[ -f /root/ygkkkca/cert.crt && -f /root/ygkkkca/private.key && -s /root/ygkkkca/cert.crt && -s /root/ygkkkca/private.key ]]; then
 ym=`bash ~/.acme.sh/acme.sh --list | tail -1 | awk '{print $1}'`
 echo $ym > /root/ygkkkca/ca.log
@@ -1526,7 +1540,7 @@ echo
 
 resvmess(){
 if [[ "$tls" = "false" ]]; then
-if ps -ef 2>/dev/null | grep "[l]ocalhost:$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.inbounds[1].listen_port')" >/dev/null 2>&1; then
+if ps -ef 2>/dev/null | grep "[l]ocalhost:$(sb_share_json | jq -r '.inbounds[1].listen_port')" >/dev/null 2>&1; then
 echo
 white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
 red "🚀【 vmess-ws(tls)+Argo 】临时节点信息如下(可选择3-8-3，自定义CDN优选地址)：" && sbsleep 2
@@ -2025,8 +2039,8 @@ proxies:
 EOF
 }
 
-tls=$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.inbounds[1].tls.enabled')
-if ps -ef 2>/dev/null | grep -q '[c]loudflared.*run' && ps -ef 2>/dev/null | grep "[l]ocalhost:$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.inbounds[1].listen_port')" >/dev/null 2>&1 && [ "$tls" = "false" ]; then
+tls=$(sb_share_json | jq -r '.inbounds[1].tls.enabled')
+if ps -ef 2>/dev/null | grep -q '[c]loudflared.*run' && ps -ef 2>/dev/null | grep "[l]ocalhost:$(sb_share_json | jq -r '.inbounds[1].listen_port')" >/dev/null 2>&1 && [ "$tls" = "false" ]; then
 cat > /etc/s-box/sbox.json <<EOF
 $(sball)
 $(sbany2)
@@ -2303,7 +2317,7 @@ rules:
   - MATCH,🌍选择代理节点
 EOF
 
-elif ! ps -ef 2>/dev/null | grep -q '[c]loudflared.*run' && ps -ef 2>/dev/null | grep "[l]ocalhost:$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.inbounds[1].listen_port')" >/dev/null 2>&1 && [ "$tls" = "false" ]; then
+elif ! ps -ef 2>/dev/null | grep -q '[c]loudflared.*run' && ps -ef 2>/dev/null | grep "[l]ocalhost:$(sb_share_json | jq -r '.inbounds[1].listen_port')" >/dev/null 2>&1 && [ "$tls" = "false" ]; then
 cat > /etc/s-box/sbox.json <<EOF
 $(sball)
 $(sbany2)
@@ -2492,7 +2506,7 @@ rules:
   - MATCH,🌍选择代理节点
 EOF
 
-elif ps -ef 2>/dev/null | grep -q '[c]loudflared.*run' && ! ps -ef 2>/dev/null | grep "[l]ocalhost:$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.inbounds[1].listen_port')" >/dev/null 2>&1 && [ "$tls" = "false" ]; then
+elif ps -ef 2>/dev/null | grep -q '[c]loudflared.*run' && ! ps -ef 2>/dev/null | grep "[l]ocalhost:$(sb_share_json | jq -r '.inbounds[1].listen_port')" >/dev/null 2>&1 && [ "$tls" = "false" ]; then
 cat > /etc/s-box/sbox.json <<EOF
 $(sball)
 $(sbany2)
@@ -4599,6 +4613,8 @@ fi
 }
 
 sbshare(){
+local sb_share_config
+sb_share_config=$(sb_share_json) || { red "无法解析 sb.json，已有分享链接已保留"; return 1; }
 gitlabsafe
 rm -rf /etc/s-box/{jhdy,vl_reality,vm_ws_argols,vm_ws_argogd,vm_ws,vm_ws_tls,hy2,tuic5,an}.txt
 result_vl_vm_hy_tu && resvless && resvmess && reshy2 && restu5
@@ -5292,7 +5308,7 @@ sbdns_isnat64 && sbnet4 && sbdns_restore
 # 非交互入口：sbagent 重置参数后调用，重新生成分享链接/订阅并推送 Gitlab、TG
 if [[ "$1" == "--share" ]]; then
 sbactive
-sbshare > /dev/null 2>&1
+sbshare > /dev/null 2>&1 || exit 1
 [[ -d /etc/s-box/.git ]] && gitlabsubgo > /dev/null 2>&1
 [[ -f /etc/s-box/sbtg.sh ]] && bash /etc/s-box/sbtg.sh > /dev/null 2>&1
 exit 0

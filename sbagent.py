@@ -45,7 +45,7 @@ try:
 except ImportError:  # 极少数精简系统的 python3 不带 sqlite3，流量统计不可用
     sqlite3 = None
 
-VERSION = "1.4.11"
+VERSION = "1.4.12"
 START_TS = time.time()  # 进程启动时间：重启后拒绝启动前签发的请求（内存中的 nonce 表已清空，防止重放）
 UPDATE_BASE = os.environ.get("SB_UPDATE_BASE", "https://raw.githubusercontent.com/yixuexiaoao/sing-box-yg/main")
 SB_SCRIPT = os.environ.get("SB_SCRIPT", "/usr/bin/sb")
@@ -185,15 +185,28 @@ def load_json(path, default=None):
         return default
 
 
+JSON_STRING = r'"(?:[^"\\]|\\.)*"'
+JSON_COMMENTS = re.compile(JSON_STRING + r"|//[^\r\n]*|/\*[\s\S]*?\*/")
+JSON_TRAILING_COMMA = re.compile(JSON_STRING + r"|,(?=[ \t\r\n]*[}\]])")
+JSON_SPACE = re.compile(r"[ \t\r\n]*")
+JSON_DECODER = json.JSONDecoder()
+
+
+def mask_json_comments(text):
+    return JSON_COMMENTS.sub(lambda m: m[0] if m[0][0] == '"' else re.sub(r"[^\r\n]", " ", m[0]), text)
+
+
+def mask_trailing_commas(text):
+    return JSON_TRAILING_COMMA.sub(lambda m: " " if m[0] == "," else m[0], text)
+
+
 def load_sbjson():
-    # 与 sb.sh 一致：去掉 // 之后的内容再解析
     text = read(os.path.join(SB_DIR, "sb.json"))
-    if not text:
-        return {}
     try:
-        return json.loads(re.sub(r"//.*", "", text))
+        cfg = json.loads(mask_trailing_commas(mask_json_comments(text)))
     except ValueError:
         return {}
+    return cfg if isinstance(cfg, dict) else {}
 
 
 def is_alpine():
@@ -1107,8 +1120,9 @@ def do_reset(items, regen=True):
 
 def _keep_backups(d, n):
     try:
-        for old in sorted(os.listdir(d))[:-n]:
-            shutil.rmtree(os.path.join(d, old), ignore_errors=True)
+        paths = [entry.path for entry in os.scandir(d) if entry.is_dir(follow_symlinks=False)]
+        for old in sorted(paths, key=os.path.getmtime)[:-n]:
+            shutil.rmtree(old, ignore_errors=True)
     except OSError:
         pass
 
@@ -1209,7 +1223,6 @@ def tg_send(text):
 # 每 2 秒读取一次活动连接的累计上/下行字节，与服务器总流量对账：
 # 两次采样之间关闭的连接，其未采到的字节按比例归到刚消失的连接，否则记为“短连接(未识别)”，
 # 因此按 IP/网址 汇总的流量之和与服务器总流量一致。按小时聚合写入 SQLite。
-CLASH_RE = re.compile(r',\s*"experimental":\{"clash_api":\{[^{}]*\}\}')
 SHORT_HOST = "(短连接/未识别)"
 
 
@@ -1227,45 +1240,167 @@ def traffic_conf(p=None):
     return conf
 
 
-def traffic_enabled():
-    return "clash_api" in (load_sbjson().get("experimental") or {})
+def managed_clash(conf):
+    port, secret = conf.get("port"), conf.get("secret")
+    if type(port) is int and 0 < port <= 65535 and isinstance(secret, str) and secret:
+        return {"external_controller": "127.0.0.1:%d" % port, "secret": secret}
+    return None
+
+
+def configured_clash(cfg):
+    experimental = cfg.get("experimental")
+    return experimental.get("clash_api") if isinstance(experimental, dict) else None
+
+
+def traffic_enabled(cfg=None, conf=None):
+    desired = managed_clash(traffic_conf() if conf is None else conf)
+    clash = configured_clash(load_sbjson() if cfg is None else cfg)
+    return bool(desired) and isinstance(clash, dict) and all(clash.get(k) == v for k, v in desired.items())
+
+
+def json_fields(clean, start):
+    """返回 JSONC 对象的字段位置，用于修改单个选项而保留配置注释与行号。"""
+    fields = {}
+    pos = JSON_SPACE.match(clean, start + 1).end()
+    while clean[pos] != "}":
+        key_start = pos
+        name, key_end = JSON_DECODER.raw_decode(clean, pos)
+        colon = JSON_SPACE.match(clean, key_end).end()
+        value_start = JSON_SPACE.match(clean, colon + 1).end()
+        _, end = JSON_DECODER.raw_decode(clean, value_start)
+        if name in fields:
+            raise ValueError("配置包含重复字段：" + name)
+        fields[name] = (key_start, value_start, end)
+        pos = JSON_SPACE.match(clean, end).end()
+        if clean[pos] == ",":
+            pos = JSON_SPACE.match(clean, pos + 1).end()
+    return fields
+
+
+def insert_json_field(text, fields, start, content):
+    pos = list(fields.values())[-1][2] if fields else start + 1
+    return text[:pos] + ("," if fields else "") + content + text[pos:]
+
+
+def remove_json_field(text, without_comments, fields, name):
+    names = list(fields)
+    index = names.index(name)
+    start, _, end = fields[name]
+    previous_end = fields[names[index - 1]][2] if index else end
+    comma = JSON_SPACE.match(without_comments, previous_end).end()
+    keep_lines = re.sub(r"[^\r\n]", "", text[start:end])
+    if without_comments[comma] != ",":
+        return text[:start] + keep_lines + text[end:]
+    if index:
+        return text[:comma] + text[comma + 1:start] + keep_lines + text[end:]
+    return text[:start] + keep_lines + text[end:comma] + text[comma + 1:]
+
+
+def edit_clash(text, desired, on, preserve_custom=False):
+    without_comments = mask_json_comments(text)
+    clean = mask_trailing_commas(without_comments)
+    cfg = json.loads(clean)
+    if not isinstance(cfg, dict):
+        raise ValueError("配置根节点必须为对象")
+    root = JSON_SPACE.match(clean).end()
+    fields = json_fields(clean, root)
+    value = json.dumps(desired, separators=(",", ":"))
+    payload = '"clash_api":' + value
+    if "experimental" not in fields:
+        return insert_json_field(text, fields, root, '"experimental":{' + payload + '}') if on else text
+    _, start, end = fields["experimental"]
+    experimental = cfg["experimental"]
+    if not isinstance(experimental, dict):
+        if on:
+            raise ValueError("experimental 必须为对象才能附加流量统计")
+        return text
+    children = json_fields(clean, start)
+    if "clash_api" not in children:
+        # 保留原有的 experimental 对象，即使原本是空对象。
+        return insert_json_field(text, children, start, '"clash_api": ' + value) if on else text
+    if desired is None or experimental["clash_api"] != desired:
+        if preserve_custom:
+            return text
+        raise ValueError("已有自定义 Clash API，sbagent 保留此设置")
+    if on:
+        return text
+    if len(children) == 1 and text[start:end] == "{" + payload + "}":
+        return remove_json_field(text, without_comments, fields, "experimental")
+    return remove_json_field(text, without_comments, children, "clash_api")
 
 
 @serialized
 def set_traffic(on):
     if on and sqlite3 is None:
         raise RuntimeError("当前 python3 缺少 sqlite3 模块，无法启用流量统计")
-    exp = load_sbjson().get("experimental")
-    if on and exp and not CLASH_RE.search(read(os.path.join(SB_DIR, "sb.json"))):
-        raise RuntimeError("配置中已有自定义 experimental 设置，为避免冲突未自动启用")
+    active = os.path.join(SB_DIR, "sb.json")
+    paths = conf_paths()
+    if on and active not in paths:
+        raise RuntimeError("未安装 Sing-box（缺少 sb.json）")
     conf = traffic_conf()
-    if on and not conf.get("port"):
+    new_settings = on and managed_clash(conf) is None
+    previous_clash = None
+    if new_settings:
+        try:
+            with open(CLASH_CONF, encoding="utf-8", newline="") as f:
+                previous_clash = f.read()
+        except FileNotFoundError:
+            pass
         used = set(inbound_ports())
+        used.update(i["listen_port"] for i in (load_sbjson().get("services") or [])
+                    if isinstance(i, dict) and type(i.get("listen_port")) is int)
         api = load_json(API_CONF, None) or {}
         if api.get("port"):
             used.add(int(api["port"]))
         conf.update(port=free_port(used), secret=secrets.token_hex(16))
-        write(CLASH_CONF, json.dumps(conf), 0o600)
-    snippet = ',"experimental":{"clash_api":{"external_controller":"127.0.0.1:%d","secret":"%s"}}' % (
-        conf.get("port", 0), conf.get("secret", ""))
-    originals, changed = {}, False
-    for path in conf_paths():
-        text = read(path)
-        new = CLASH_RE.sub("", text)
-        if on:
-            i = new.rstrip().rfind("}")  # 插在根对象最后一个 } 之前，同一行，不改变行号
-            new = new[:i] + snippet + new[i:]
+    desired = managed_clash(conf)
+    changes = []
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8", newline="") as f:
+                text = f.read()
+            new = edit_clash(text, desired, on, preserve_custom=not on and path != active)
+        except ValueError as e:
+            raise RuntimeError("%s：%s" % (os.path.basename(path), e)) from e
         if new != text:
-            originals[path] = text
+            changes.append((path, text, new))
+    originals = []
+    active_changed = any(path == active for path, _, _ in changes)
+    saved_clash = restart_attempted = False
+    try:
+        for path, text, new in changes:
             write(path, new)
-            changed = True
-    if changed:
-        ok, msg = sb_check(os.path.join(SB_DIR, "sb.json"))
-        if not ok:
-            for path, text in originals.items():
+            originals.append((path, text))
+        if active_changed:
+            ok, msg = sb_check(active)
+            if not ok:
+                raise RuntimeError("配置校验失败，已回滚：" + msg[:300])
+        if new_settings:
+            write(CLASH_CONF, json.dumps(conf), 0o600)
+            saved_clash = True
+        if active_changed:
+            restart_attempted = True
+            rc, msg = svc_restart("sing-box")
+            if rc != 0 or not _sleep_active():
+                raise RuntimeError("流量采集变更后服务启动失败" + ("：" + msg[:200] if msg else ""))
+    except Exception as e:
+        try:
+            for path, text in originals:
                 write(path, text)
-            raise RuntimeError("配置校验失败，已回滚：" + msg[:300])
-        svc_restart("sing-box")
+            if saved_clash:
+                if previous_clash is None:
+                    os.remove(CLASH_CONF)
+                else:
+                    write(CLASH_CONF, previous_clash, 0o600)
+        except OSError as restore:
+            raise RuntimeError("恢复流量采集配置失败，请检查服务器配置文件") from restore
+        if restart_attempted:
+            rc, _ = svc_restart("sing-box")
+            message = str(e) + "。已恢复原配置"
+            if rc != 0 or not _sleep_active():
+                message += "，旧服务启动未确认"
+            raise RuntimeError(message) from e
+        raise
     return {"enabled": traffic_enabled()}
 
 
@@ -1457,7 +1592,7 @@ class TrafficCollector(threading.Thread):
                     self.error = "nic: %s" % e
             try:
                 conf = traffic_conf()
-                if conf.get("port") and traffic_enabled():
+                if traffic_enabled(conf=conf):
                     self.sample(self.fetch(conf))
                     self.error = ""
                 else:
@@ -1620,10 +1755,11 @@ def purge_traffic(p):
     return {"removed": n, "range": [fmt_ts(start), fmt_ts(end)], "db_size": os.path.getsize(TRAFFIC_DB)}
 
 
-def traffic_info():
-    return {"enabled": traffic_enabled(), "available": sqlite3 is not None,
+def traffic_info(cfg=None):
+    conf = traffic_conf()
+    return {"enabled": traffic_enabled(cfg, conf), "available": sqlite3 is not None,
             "db_size": os.path.getsize(TRAFFIC_DB) if os.path.exists(TRAFFIC_DB) else 0,
-            "retain_days": traffic_conf().get("retain_days"),
+            "retain_days": conf.get("retain_days"),
             "collector": (COLLECTOR.error or "ok") if COLLECTOR is not None else None}
 
 
@@ -1803,6 +1939,24 @@ def _core_installed():
     return v.splitlines()[0].replace("sing-box version ", "").strip() if v else ""
 
 
+def core_upgrade_config(old, target):
+    # 同一配置族保留实际配置；只有明确跨越 1.10 兼容模板边界才切换。
+    if CORE_VERSION_RE.fullmatch(old) and old.startswith("1.10.") != target.startswith("1.10."):
+        return os.path.join(SB_DIR, "sb10.json" if target.startswith("1.10.") else "sb11.json")
+    return os.path.join(SB_DIR, "sb.json")
+
+
+def atomic_copy(src, dest):
+    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(dest) + ".", dir=os.path.dirname(dest) or ".")
+    os.close(fd)
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
 @serialized
 def do_core_upgrade(p=None):
     p = p or {}
@@ -1831,46 +1985,62 @@ def do_core_upgrade(p=None):
             if not member.isfile():
                 raise RuntimeError("压缩包内容异常")
             binary = tf.extractfile(member).read()
-        new_bin = SB_BIN + ".new"
-        with open(new_bin, "wb") as f:
-            f.write(binary)
-        os.chmod(new_bin, 0o755)
+        active_cfg = os.path.join(SB_DIR, "sb.json")
+        cfg = core_upgrade_config(old, want)
+        fd, new_bin = tempfile.mkstemp(prefix=".sing-box-core-", dir=os.path.dirname(SB_BIN) or ".")
         try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(binary)
+            os.chmod(new_bin, 0o755)
             rc, out = runs([new_bin, "version"])
             if rc != 0 or ("sing-box version " + want) not in out.splitlines():
                 raise RuntimeError("新内核无法运行或版本不符：" + out[:200])
-            num = "10" if want.startswith("1.10.") else "11"
-            cfg = os.path.join(SB_DIR, "sb%s.json" % num)
             rc, out = runs([new_bin, "check", "-c", cfg])
             if rc != 0:
                 raise RuntimeError("新内核不兼容当前配置（sing-box check 失败），未做任何改动：" + out[:300])
-            bdir = os.path.join(SB_DIR, "backup", "core-" + time.strftime("%Y%m%d-%H%M%S"))
-            os.makedirs(bdir, exist_ok=True)
+            backup_root = os.path.join(SB_DIR, "backup")
+            os.makedirs(backup_root, exist_ok=True)
+            bdir = tempfile.mkdtemp(prefix="core-" + time.strftime("%Y%m%d-%H%M%S") + "-", dir=backup_root)
             shutil.copy2(SB_BIN, os.path.join(bdir, "sing-box"))
-            shutil.copy2(os.path.join(SB_DIR, "sb.json"), os.path.join(bdir, "sb.json"))
-            _keep_backups(os.path.join(SB_DIR, "backup"), 10)
+            shutil.copy2(active_cfg, os.path.join(bdir, "sb.json"))
             os.replace(new_bin, SB_BIN)
         finally:
             if os.path.exists(new_bin):
                 os.remove(new_bin)
-        shutil.copyfile(cfg, os.path.join(SB_DIR, "sb.json"))
-        if num == "10" and not os.path.exists("/root/geosite.db"):
-            # 1.10 内核的 geosite 分流需要规则库（与 sb.sh 一致）
-            for f in ("geoip.db", "geosite.db"):
-                try:
-                    write_bytes("/root/" + f, http_get("https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/" + f, 64 * 1024 * 1024))
-                except Exception:
-                    pass
-        svc_restart("sing-box")
-        ok = all(_sleep_active() for _ in range(3))
-        if not ok:
-            shutil.copy2(os.path.join(bdir, "sing-box"), SB_BIN)
-            shutil.copy2(os.path.join(bdir, "sb.json"), os.path.join(SB_DIR, "sb.json"))
-            svc_restart("sing-box")
-            raise RuntimeError("新内核 %s 启动后未能稳定运行，已恢复为 %s" % (want, old))
-        share_cmd = os.environ.get("SB_SHARE_CMD")
-        if share_cmd or os.path.exists(SB_CMD):  # 1.10 与新内核的协议不同（Anytls），重新生成分享链接
-            runs(share_cmd or "cd /root && bash %s --share >/dev/null 2>&1" % SB_CMD, timeout=240, shell=True)
+        config_changed = False
+        try:
+            if cfg != active_cfg:
+                atomic_copy(cfg, active_cfg)
+                config_changed = True
+            if want.startswith("1.10.") and not os.path.exists("/root/geosite.db"):
+                # 1.10 内核的 geosite 分流需要规则库（与 sb.sh 一致）
+                for f in ("geoip.db", "geosite.db"):
+                    try:
+                        write_bytes("/root/" + f, http_get("https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/" + f, 64 * 1024 * 1024))
+                    except Exception:
+                        pass
+            rc, msg = svc_restart("sing-box")
+            if rc != 0:
+                raise RuntimeError("重启失败：" + msg[:200])
+            if not all(_sleep_active() for _ in range(3)):
+                raise RuntimeError("启动后未能稳定运行")
+        except Exception as e:
+            try:
+                atomic_copy(os.path.join(bdir, "sing-box"), SB_BIN)
+                if config_changed:
+                    atomic_copy(os.path.join(bdir, "sb.json"), active_cfg)
+            except OSError as restore:
+                raise RuntimeError("恢复旧内核文件失败，备份保留在 %s" % bdir) from restore
+            rc, _ = svc_restart("sing-box")
+            message = "新内核 %s 失败，已恢复为 %s：%s" % (want, old or "旧内核文件", str(e)[:250])
+            if rc != 0 or not svc_active("sing-box"):
+                message += "。旧服务重启未确认，请检查 sing-box 日志"
+            raise RuntimeError(message) from e
+        _keep_backups(backup_root, 10)
+        if config_changed:  # 跨越 1.10 兼容模板边界后更新节点分享链接
+            share_cmd = os.environ.get("SB_SHARE_CMD")
+            if share_cmd or os.path.exists(SB_CMD):
+                runs(share_cmd or "cd /root && bash %s --share >/dev/null 2>&1" % SB_CMD, timeout=240, shell=True)
         return {"from": old, "to": _core_installed(), "changed": True, "active": svc_active("sing-box"), "backup": bdir}
     finally:
         CORE_LOCK.release()
@@ -1931,7 +2101,10 @@ def status(_p=None):
         "server_ip": read(os.path.join(SB_DIR, "server_ip.log")).strip(),
         "inbounds": inbounds, "argo": argo, "log": log_info(), "last_reset": last_reset(),
         "schedule": cron_get("sbagent.py reset --cron"), "leak": leak_conf(), "time": fmt_ts(time.time()),
-        "traffic": traffic_info(), "api": api_public(),
+        "traffic": traffic_info(cfg), "api": api_public(),
+        "core_apis": {"clash_configured": isinstance(configured_clash(cfg), dict),
+                      "native_configured": any(isinstance(s, dict) and s.get("type") == "api"
+                                               for s in (cfg.get("services") or []))},
     }
 
 
