@@ -74,7 +74,7 @@ check 'unchanged app avoids duplicate website restart' "$(wc -l < "$fixture/rest
 APP_DOWNLOAD_FAIL=1 servwebinstall
 check 'failed app download preserves installed version' "$? $(grep -c current "$keep_path/app.js")" '1 1'
 # 本地订阅保留可用的单段字符，拒绝点目录和目录分隔符。
-source <(sed -n '/^sbsubtokenok(){/,/^}/p' sb.sh)
+source <(sed -n '/^sbsubtokenok(){/,/^}/p;/^sbportok(){/,/^}/p' sb.sh)
 for value in 'fixture-uuid' '中文订阅' 'a_b.~!$&()+,;=:@' '-fixture'; do
 sbsubtokenok "$value"
 check "subscription accepts ordinary single component [$value]" "$?" 0
@@ -88,7 +88,13 @@ for subfile in clmi.yaml sbox.json jhsub.txt; do printf 'fixture\n' > "$fixture/
 source <(sed -n '/^ipsub(){/,/^vmesscfadd(){/ { /^vmesscfadd(){/d; p; }' sb.sh | sed "s#/etc/s-box#$fixture/subconfig#g;s#/root/websbox#$fixture/websbox#g;s#/etc/local.d#$fixture/local.d#g")
 green(){ :; }; red(){ :; }; yellow(){ :; }; sleep(){ :; }; pgrep(){ return 1; }
 readp(){
-if [[ $1 == *'请选择'* ]]; then printf -v "$2" '%s' "${SUB_MENU:-2}"; else printf -v "$2" '%s' "$TOKEN_INPUT"; fi
+if [[ $1 == *'请选择'* ]]; then
+printf -v "$2" '%s' "${SUB_MENU:-2}"
+elif [[ $1 == *'端口'* ]]; then
+printf -v "$2" '%s' "${PORT_INPUT:-18080}"
+else
+printf -v "$2" '%s' "$TOKEN_INPUT"
+fi
 }
 busybox(){ :; }; busybox-extras(){ :; }; crontab(){ :; }; rc-update(){ :; }; sbshare(){ :; }; sb(){ :; }
 sbcron="$fixture/cron"
@@ -126,11 +132,18 @@ printf 'occupied\n' > "$fixture/subconfig/subtoken.log"
 TOKEN_INPUT=another ipsub >/dev/null 2>&1
 check 'saved ordinary file refuses token rotation' "$? $(cat "$fixture/subconfig/subtoken.log") $([[ -f $fixture/websbox/occupied ]] && echo present)" '1 occupied present'
 unset -f mv
-ln -s "$fixture/outside" "$fixture/websbox/linked"
-if [[ -L $fixture/websbox/linked ]]; then
-printf 'linked\n' > "$fixture/subconfig/subtoken.log"
+link_name=linked
+ln -s "$fixture/outside" "$fixture/websbox/$link_name"
+if [[ ! -L $fixture/websbox/$link_name && ${OSTYPE:-} == msys* ]]; then
+# Git Bash 默认会复制目录，改用无需管理员权限的 Windows 目录联接。
+link_name=linked-junction
+node -e 'require("node:fs").symlinkSync(process.argv[1], process.argv[2], "junction")' "$(cygpath -w "$fixture/outside")" "$(cygpath -w "$fixture/websbox/$link_name")"
+fi
+if [[ -L $fixture/websbox/$link_name ]]; then
+printf '%s\n' "$link_name" > "$fixture/subconfig/subtoken.log"
 SUB_MENU=3 ipsub >/dev/null 2>&1
 check 'saved subscription symlink is refused before link creation' "$? $([[ -e $fixture/outside/sbox.json ]] && echo present || echo absent)" '1 absent'
+check 'symlink startup check passes through validated menu port input' "$(cat "$fixture/subconfig/subport.log")" 18080
 else
 echo 'SKIP native symlink check unavailable in this environment'
 fi
