@@ -46,7 +46,7 @@ try:
 except ImportError:  # 极少数精简系统的 python3 不带 sqlite3，流量统计不可用
     sqlite3 = None
 
-VERSION = "1.4.13"
+VERSION = "1.5.0"
 START_TS = time.time()  # 进程启动时间：重启后拒绝启动前签发的请求（内存中的 nonce 表已清空，防止重放）
 UPDATE_BASE = os.environ.get("SB_UPDATE_BASE", "https://raw.githubusercontent.com/yixuexiaoao/sing-box-yg/main")
 SB_SCRIPT = os.environ.get("SB_SCRIPT", "/usr/bin/sb")
@@ -1507,6 +1507,48 @@ def db_connect():
     return con
 
 
+def load_collection_state():
+    state = {"version": 1, "last_commit": None, "history_since": None,
+             "paused": False, "pause_since": None, "proxy_unavailable_since": None,
+             "gaps": [], "truncated": False, "persisted": True}
+    try:
+        with open(TRAFFIC_DB + ".state.json", "rb") as source:
+            saved = json.loads(source.read(32769))
+        if not isinstance(saved, dict) or saved.get("version") != 1:
+            return state
+        def timestamp(value):
+            return value if isinstance(value, (int, float)) and math.isfinite(value) and value > 0 else None
+        state["last_commit"] = timestamp(saved.get("last_commit"))
+        state["history_since"] = timestamp(saved.get("history_since"))
+        state["pause_since"] = timestamp(saved.get("pause_since"))
+        state["proxy_unavailable_since"] = timestamp(saved.get("proxy_unavailable_since"))
+        state["paused"] = bool(saved.get("paused") and state["pause_since"])
+        gaps = saved.get("gaps")
+        if isinstance(gaps, list):
+            state["truncated"] = bool(saved.get("truncated") or len(gaps) > 32)
+            for gap in gaps[-32:]:
+                if not isinstance(gap, dict) or not timestamp(gap.get("start")):
+                    continue
+                end = timestamp(gap.get("end"))
+                if end is not None and end < gap["start"]:
+                    continue
+                state["gaps"].append({"start": gap["start"], "end": end,
+                                      "source": "proxy" if gap.get("source") == "proxy" else "all",
+                                      "precision": gap.get("precision") if gap.get("precision") in
+                                      ("pending", "estimated", "unknown") else "unknown"})
+    except (OSError, ValueError, TypeError):
+        pass
+    return state
+
+
+def collection_info():
+    if COLLECTOR is not None:
+        with COLLECTOR.lock:
+            return dict(COLLECTOR.collection, gaps=[dict(gap) for gap in COLLECTOR.collection["gaps"]],
+                        running=True, error="采集异常，请检查服务器本地状态" if COLLECTOR.error else "")
+    return dict(load_collection_state(), running=False)
+
+
 class TrafficCollector(threading.Thread):
     INTERVAL = 2
     FLUSH = 30
@@ -1516,6 +1558,30 @@ class TrafficCollector(threading.Thread):
         self.lock = threading.Lock()
         self.flush_lock = threading.Lock()
         self.flush_paused = False
+        self.source_failed_since = None
+        self.source_failure_saved = False
+        self.source_failure_attempted = False
+        self.collection = load_collection_state()
+        if self.collection["history_since"] is None:
+            self.collection["history_since"] = START_TS
+        for gap in self.collection["gaps"]:
+            if gap["end"] is None and gap.get("source") == "proxy":
+                gap.update(end=max(gap["start"], START_TS), precision="unknown")
+                self.collection["persisted"] = False
+        self.collection["proxy_unavailable_since"] = None
+        if self.collection["paused"]:
+            for gap in self.collection["gaps"]:
+                if gap["end"] is None:
+                    if self.collection["last_commit"]:
+                        gap["start"] = min(gap["start"], self.collection["last_commit"])
+                    gap.update(end=max(gap["start"], START_TS), precision="unknown")
+            self.collection.update(paused=False, pause_since=None, persisted=False)
+        elif self.collection["last_commit"] and self.collection["last_commit"] + 1 < START_TS:
+            self.collection["gaps"].append({"start": self.collection["last_commit"],
+                                            "end": START_TS, "precision": "unknown"})
+            self.collection["persisted"] = False
+        self.collection["truncated"] |= len(self.collection["gaps"]) > 32
+        self.collection["gaps"] = self.collection["gaps"][-32:]
         self.seen = {}           # 连接ID -> {up, down, key}
         self.tot = None          # 上次采样的服务器总 (up, down)
         self.buckets = {}        # (hour, src, host, inbound, outbound) -> [up, down, conns]
@@ -1525,6 +1591,55 @@ class TrafficCollector(threading.Thread):
         self.nic_prev = None     # 网卡计数 {iface: (rx, tx)}
         self.nic = {}            # hour -> [rx, tx]
         self.last_nic = 0
+
+    def persist_collection(self):
+        # 每次成功入账或首次暂停时保存，持续故障的重试不会反复写状态文件。
+        with self.lock:
+            saved = dict(self.collection, gaps=[dict(gap) for gap in self.collection["gaps"]], persisted=True)
+            # 小型状态文件与转换使用同一把锁，防止并发查询写回较旧的事件快照。
+            try:
+                write(TRAFFIC_DB + ".state.json", json.dumps(saved, separators=(",", ":")), mode=0o600)
+                persisted = True
+            except OSError:
+                persisted = False
+            self.collection["persisted"] = persisted
+            self.source_failure_saved = persisted and self.source_failed_since is not None
+
+    def proxy_failed(self, now=None):
+        now = time.time() if now is None else now
+        with self.lock:
+            if self.source_failed_since is None:
+                self.source_failed_since = now
+                self.source_failure_saved = False
+                self.source_failure_attempted = False
+                self.collection.update(proxy_unavailable_since=now, persisted=False)
+                self.collection["gaps"].append({"start": now, "end": None, "precision": "unknown", "source": "proxy"})
+                self.collection["truncated"] |= len(self.collection["gaps"]) > 32
+                self.collection["gaps"] = self.collection["gaps"][-32:]
+            self.tot = None  # 沿用原有行为，源失联后重新建立基线，差额完整性未知。
+            self.error = "代理采集源暂不可用"
+            save = (now - self.source_failed_since >= self.FLUSH and
+                    not self.source_failure_saved and not self.source_failure_attempted)
+            if save:
+                self.source_failure_attempted = True
+        if save:
+            self.persist_collection()
+
+    def proxy_recovered(self, now=None):
+        with self.lock:
+            if self.source_failed_since is None:
+                return
+            for gap in self.collection["gaps"]:
+                if gap["end"] is None and gap.get("source") == "proxy":
+                    gap["end"] = time.time() if now is None else now
+            save = self.source_failure_saved
+            self.source_failed_since = None
+            self.source_failure_saved = False
+            self.source_failure_attempted = False
+            self.collection.update(proxy_unavailable_since=None, persisted=False)
+            self.error = ""
+        if save:
+            self.persist_collection()
 
     def fetch(self, conf):
         req = urllib.request.Request("http://127.0.0.1:%d/connections" % conf["port"],
@@ -1641,8 +1756,15 @@ class TrafficCollector(threading.Thread):
             except Exception as error:
                 # 写入失败后暂停新增采样，防止持续故障令待重试明细无限增长。
                 with self.lock:
+                    first_pause = not self.flush_paused
+                    if first_pause:
+                        since = time.time()
+                        self.collection.update(paused=True, pause_since=since, persisted=False)
+                        self.collection["gaps"].append({"start": since, "end": None, "precision": "pending"})
+                        self.collection["truncated"] |= len(self.collection["gaps"]) > 32
+                        self.collection["gaps"] = self.collection["gaps"][-32:]
                     self.flush_paused = True
-                    self.error = "flush: %s（采集已暂停，等待数据库恢复）" % str(error)[:200]
+                    self.error = "数据库暂不可用，采集已暂停"
                     for name, pending in (("buckets", buckets), ("totals", totals), ("nic", nic)):
                         target = getattr(self, name)
                         if not target:
@@ -1652,15 +1774,24 @@ class TrafficCollector(threading.Thread):
                             current = target.setdefault(key, [0] * len(values))
                             for index, value in enumerate(values):
                                 current[index] += value
+                if first_pause:
+                    self.persist_collection()
                 raise
             finally:
                 if con is not None:
                     con.close()
             with self.lock:
+                committed = time.time()
+                self.collection["last_commit"] = committed
                 if self.flush_paused:
                     # 沿用累计计数基线补回暂停期间总量，细分时间与连接归属精度降低。
+                    for gap in self.collection["gaps"]:
+                        if gap["end"] is None and gap.get("source") != "proxy":
+                            gap.update(end=committed, precision="estimated")
+                    self.collection.update(paused=False, pause_since=None)
                     self.flush_paused = False
-                    self.error = ""
+                    self.error = "代理采集源暂不可用" if self.source_failed_since is not None else ""
+            self.persist_collection()
 
     def run(self):
         while True:
@@ -1669,26 +1800,25 @@ class TrafficCollector(threading.Thread):
                 try:
                     self.sample_nic()
                 except Exception as e:
-                    self.error = "nic: %s" % e
+                    self.error = "网卡采集暂不可用"
             try:
                 conf = traffic_conf()
                 if self.flush_paused:
                     pass  # 仍按 FLUSH 周期重试已有批次，期间保留暂停状态反馈。
                 elif traffic_enabled(conf=conf):
                     self.sample(self.fetch(conf))
+                    self.proxy_recovered()
                     self.error = ""
                 else:
                     self.tot = None
                     time.sleep(10)
-            except Exception as e:  # sing-box 重启或未就绪
-                self.error = str(e)[:200]
-                with self.lock:
-                    self.tot = None
+            except Exception:  # sing-box 重启或未就绪，响应仅提供固定状态文案。
+                self.proxy_failed()
             if time.time() - self.last_flush >= self.FLUSH:
                 try:
                     self.flush()
                 except Exception as e:
-                    self.error = "flush: %s（采集已暂停，等待数据库恢复）" % str(e)[:200]
+                    self.error = "数据库暂不可用，采集已暂停"
             time.sleep(self.INTERVAL)
 
 
@@ -1736,13 +1866,18 @@ def traffic_range(p):
 
 
 def query_traffic(p):
-    if COLLECTOR is not None:
-        COLLECTOR.flush()
+    if COLLECTOR is not None and (not COLLECTOR.flush_paused or time.time() - COLLECTOR.last_flush >= COLLECTOR.FLUSH):
+        try:
+            COLLECTOR.flush()
+        except Exception:
+            if not COLLECTOR.flush_paused:
+                raise
     timeline = p.get("timeline") is True
     if not os.path.exists(TRAFFIC_DB):
-        result = {"enabled": traffic_enabled(), "rows": [], "total": {"up": 0, "down": 0},
+        result = {"enabled": traffic_enabled(), "rows": [], "total": {"up": 0, "down": 0, "sampled": 0},
                   "matched": {"up": 0, "down": 0, "conns": 0},
-                  "nic": {"rx": 0, "tx": 0, "since": "", "sampled": 0}, "range": []}
+                  "nic": {"rx": 0, "tx": 0, "since": "", "sampled": 0}, "range": [],
+                  "collection": collection_info()}
         if timeline:
             result.update(buckets=[], truncated=False)
         return result
@@ -1780,7 +1915,7 @@ def query_traffic(p):
                 " WHERE hour >= ? AND hour < ? UNION SELECT hour FROM nic WHERE hour >= ? AND hour < ?)"
                 " SELECT hours.hour, COALESCE(matched.up, 0), COALESCE(matched.down, 0),"
                 " COALESCE(matched.conns, 0), COALESCE(matched.ips, 0), COALESCE(matched.hosts, 0),"
-                " nic.rx, nic.tx, COALESCE(total.up, 0), COALESCE(total.down, 0) FROM hours"
+                " nic.rx, nic.tx, COALESCE(total.up, 0), COALESCE(total.down, 0), total.hour IS NOT NULL FROM hours"
                 " LEFT JOIN matched ON matched.hour = hours.hour LEFT JOIN nic ON nic.hour = hours.hour"
                 " LEFT JOIN total ON total.hour = hours.hour ORDER BY hours.hour DESC LIMIT ?",
                 args + [start, end, start, end, 5001]).fetchall()
@@ -1794,23 +1929,25 @@ def query_traffic(p):
             m = tuple(sum(row[col] or 0 for row in grouped) for col in (1, 2, 3))
         else:
             m = con.execute("SELECT SUM(up), SUM(down), SUM(conns) FROM traffic WHERE " + w, args).fetchone()
-        t = con.execute("SELECT SUM(up), SUM(down) FROM total WHERE hour >= ? AND hour < ?", (start, end)).fetchone()
+        t = con.execute("SELECT SUM(up), SUM(down), COUNT(*) FROM total WHERE hour >= ? AND hour < ?", (start, end)).fetchone()
         n = con.execute("SELECT SUM(rx), SUM(tx), COUNT(*) FROM nic WHERE hour >= ? AND hour < ?", (start, end)).fetchone()
         n0 = con.execute("SELECT MIN(hour) FROM nic").fetchone()
     finally:
         con.close()
+    collection = collection_info()
     result = {
         "enabled": traffic_enabled(), "group": group, "range": [fmt_ts(start), fmt_ts(end)],
         "rows": [{"key": r[0], "up": r[1] or 0, "down": r[2] or 0, "conns": r[3] or 0, "ips": r[4], "hosts": r[5],
                   "first": fmt_ts(r[6]), "last": fmt_ts(r[7] + 3599)} for r in rows],
         "matched": {"up": m[0] or 0, "down": m[1] or 0, "conns": m[2] or 0},
-        "total": {"up": t[0] or 0, "down": t[1] or 0},
+        "total": {"up": t[0] or 0, "down": t[1] or 0, "sampled": t[2]},
         "nic": {"rx": n[0] or 0, "tx": n[1] or 0, "since": fmt_ts(n0[0]) if n0 and n0[0] else "", "sampled": n[2]},
         "tzoff": utc_offset(),  # 日期/小时分组键使用服务器本地时间，面板据此换算
-        "collector": COLLECTOR.error if COLLECTOR is not None else None,
+        "collector": collection.get("error") if COLLECTOR is not None else None,
+        "collection": collection,
     }
     if timeline:
-        fields = ("t", "up", "down", "conns", "ips", "hosts", "rx", "tx", "proxyUp", "proxyDown")
+        fields = ("t", "up", "down", "conns", "ips", "hosts", "rx", "tx", "proxyUp", "proxyDown", "proxySampled")
         result.update(buckets=[dict(zip(fields, row)) for row in reversed(buckets[:5000])], truncated=len(buckets) > 5000)
     return result
 
@@ -1839,10 +1976,12 @@ def purge_traffic(p):
 
 def traffic_info(cfg=None):
     conf = traffic_conf()
+    collection = collection_info()
     return {"enabled": traffic_enabled(cfg, conf), "available": sqlite3 is not None,
             "db_size": os.path.getsize(TRAFFIC_DB) if os.path.exists(TRAFFIC_DB) else 0,
             "retain_days": conf.get("retain_days"),
-            "collector": (COLLECTOR.error or "ok") if COLLECTOR is not None else None}
+            "collector": (collection.get("error") or "ok") if COLLECTOR is not None else None,
+            "collection": collection}
 
 
 # ---------------------------------------------------------------- 远程升级（脚本 sb.sh 与 sbagent.py）
@@ -2909,6 +3048,83 @@ def detect_public_ip():
     return ""
 
 
+def api_diagnose():
+    """仅本机读取接入证据，输出可直接分享的脱敏摘要。"""
+    stages = []
+
+    def add(label, state, detail, next_step):
+        stages.append({"label": label, "state": state, "detail": detail, "next": next_step})
+
+    conf = load_json(API_CONF, None)
+    port = None
+    try:
+        if not isinstance(conf, dict) or not conf.get("token"):
+            raise ValueError("missing")
+        port = int(conf["port"])
+        if not 1 <= port <= 65535:
+            raise ValueError("port")
+        perms = api_permissions(conf)
+        add("API配置", "pass", "已读取有效配置", "在面板保存对应对接信息后运行接入诊断")
+        add("read权限", "pass" if "read" in perms else "warn",
+            "已授予read权限" if "read" in perms else "未授予read权限，认证探活仍可用",
+            "需要状态查询时在sb菜单19设置read权限")
+    except (KeyError, TypeError, ValueError):
+        add("API配置", "warn", "配置缺失或无效", "在sb菜单19安装或检查API配置")
+    service_state = "unknown"
+    if has("systemctl"):
+        rc, value = runs(["systemctl", "is-active", "sbagent"], timeout=3)
+        if rc == 0 and value == "active":
+            service_state = "pass"
+        elif value in ("inactive", "failed"):
+            service_state = "warn"
+    elif has("rc-service"):
+        rc, value = runs(["rc-service", "sbagent", "status"], timeout=3)
+        if rc == 0 and "started" in value:
+            service_state = "pass"
+        elif "stopped" in value:
+            service_state = "warn"
+    add("API服务", service_state,
+        {"pass": "服务管理器确认运行中", "warn": "服务管理器报告未运行", "unknown": "未取得服务运行证据"}[service_state],
+        "未运行时在sb菜单19重启API，无法查询时在VPS检查服务管理器")
+    listening = None
+    if port is not None and has("ss"):
+        rc, value = runs(["ss", "-H", "-ltn"], timeout=3)
+        if rc == 0:
+            listening = any(len(fields) >= 4 and fields[3].rsplit(":", 1)[-1] == str(port)
+                            for fields in (line.split() for line in value.splitlines()))
+    add("TCP监听", "pass" if listening else "warn" if listening is False else "unknown",
+        "配置端口存在TCP监听，进程归属尚未核实" if listening else
+        "配置端口未见TCP监听" if listening is False else "缺少有效端口配置或ss监听证据",
+        "检查API服务后，再核对VPS防火墙与云平台安全组的TCP放行规则")
+    synced = None
+    if has("timedatectl"):
+        rc, value = runs(["timedatectl", "show", "--property=NTPSynchronized", "--value"], timeout=3)
+        if rc == 0 and value in ("yes", "no"):
+            synced = value == "yes"
+    if synced is None and has("chronyc"):
+        rc, value = runs(["chronyc", "tracking"], timeout=3)
+        if rc == 0 and re.search(r"^Leap status\s*:\s*Normal\s*$", value, re.M):
+            synced = True
+    add("时钟同步", "pass" if synced else "warn" if synced is False else "unknown",
+        "本机时间服务报告已同步" if synced else "本机时间服务尚未报告同步" if synced is False else "未取得可靠的时间同步证据",
+        "检查本机NTP同步状态，管理请求要求双方时间差在300秒以内")
+    cutoff = time.time() - 3600
+    bans = 0
+    for entry in api_log_read({"lines": 2000})["entries"]:
+        try:
+            when = time.mktime(time.strptime(entry.get("time", ""), "%Y-%m-%d %H:%M:%S"))
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if when >= cutoff and entry.get("action") == "-" and not entry.get("ok") and str(entry.get("error", "")).startswith("认证失败过多"):
+            bans += 1
+    add("近期认证拒绝", "warn" if bans else "unknown",
+        "活跃审计尾部近1小时记录%d次认证封禁汇总，普通拒绝和已轮转记录未逐项统计" % bans,
+        "远端统一404时核对Token、API路径、IP白名单与系统时间，诊断无法确认单次拒绝原因")
+    names = {"pass": "已确认", "warn": "需处理", "unknown": "未知"}
+    return {"stages": stages, "summary": "VPS本机接入自检\n" + "\n".join(
+        "%s [%s] %s\n下一步 %s" % (s["label"], names[s["state"]], s["detail"], s["next"]) for s in stages)}
+
+
 def api_info():
     conf = load_json(API_CONF, None)
     if not conf:
@@ -3061,6 +3277,7 @@ def main():
     p = sp.add_parser("coreupgrade", help="升级/切换 sing-box 内核：latest | prerelease | 版本号")
     p.add_argument("version", nargs="?", default="latest")
     sp.add_parser("apiinfo")
+    sp.add_parser("apidiagnose", help="只读本机接入自检，输出脱敏摘要")
     a = ap.parse_args()
     out = lambda o: print(json.dumps(o, ensure_ascii=False, indent=2))
     if a.cmd == "logs":
@@ -3138,6 +3355,8 @@ def main():
         out(api_uninstall())
     elif a.cmd == "apiinfo":
         out(api_info())
+    elif a.cmd == "apidiagnose":
+        print(api_diagnose()["summary"])
     else:
         ap.print_help()
 

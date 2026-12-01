@@ -35,6 +35,9 @@
 
 ## 联动和验证
 
+- 管理面板报告统一 404 或无法确认连接时，先在目标 VPS 运行 `sb` → 19 → 10，再对照面板分步诊断。通过 `python3 tests/test_diagnostics.py` 验证本机检查和脱敏摘要。
+- 版本 1.5.0 的采集器在流量库旁保存有界状态文件 `sbtraffic.db.state.json`。状态写入失败会在管理接口标记，排查时应一起检查流量库及其目录的写权限。
+
 - 协议入口为 `sbagent.py` 的 `seal`、`unseal` 和 `Api.handle`。与 Worker 共享 AES-CBC/HMAC 报文、请求时间戳和 nonce。改动作或权限时同步检查两端的 `ACTIONS`，以及 Worker 的 `READ_ACTIONS` 和审计映射。
 - 按改动运行 `bash -n sb.sh`、`bash tests/input.sh`、`bash tests/core.sh`、`bash tests/dns.sh` 或 `python -X utf8 tests/test_sbagent.py`。`tests/config_jq.sh` 需要 `jq` 和生成的配置文件作为参数。Windows 本机 Python 测试可用 Git 自带 OpenSSL。
 - 推送后确认 GitHub Actions 当前提交的 `Config check` 结果。改了 agent 协议或升级行为时，另外用 Worker 的 `test/e2e.mjs` 连本仓库的 `sbagent.py`，避免只测一端。

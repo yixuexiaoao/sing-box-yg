@@ -189,7 +189,9 @@ jobs:
       - name: input sanitizing & port validation
         run: bash tests/input.sh
       - name: sbagent unit tests
-        run: python3 tests/test_sbagent.py
+        run: |
+          python3 tests/test_sbagent.py
+          python3 tests/test_diagnostics.py
       - name: Serv00 management and isolated upgrade checks
         run: |
           node tests/serv00.cjs

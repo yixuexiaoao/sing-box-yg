@@ -5298,8 +5298,9 @@ yellow "6：设置API权限 (完全管理 / 只读+节点链接 / 仅只读)"
 yellow "7：设置API访问IP白名单"
 yellow "8：设置两次重置参数的最小间隔 (防止Token泄露后被反复重置)"
 yellow "9：查看API访问审计日志 (来源IP、操作、结果)"
+yellow "10：API本机接入自检（可复制脱敏摘要）"
 yellow "0：返回主菜单"
-readp "请选择【0-9】：" menu
+readp "请选择【0-10】：" menu
 case "$menu" in
 1 ) $sbag apiinstall >/dev/null && green "API服务已启动" && sbapishow && sbfwask "tcp/$(sbapiport)";;
 2 ) sbapishow;;
@@ -5329,6 +5330,7 @@ fi;;
 8 ) readp "两次重置的最小间隔秒数 (回车默认600，0表示不限制)：" sec
 $sbag apiset --reset-interval "${sec:-600}" >/dev/null && green "已设置";;
 9 ) $sbag apilog --lines 100;;
+10 ) $sbag apidiagnose;;
 * ) sb;;
 esac
 sbpause && sbapimenu

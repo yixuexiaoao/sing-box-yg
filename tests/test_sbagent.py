@@ -924,14 +924,14 @@ check([b["t"] for b in _timeline["buckets"]] == [_start + i * 3600 for i in rang
       and not _timeline["truncated"] and _timeline["rows"] == [],
       "UTC timeline merges filtered proxy, total-only and NIC-only hours in chronological order")
 check(_timeline["buckets"][0] == {"t": _start, "up": 5, "down": 10, "conns": 2, "ips": 1, "hosts": 1,
-                                    "rx": 1000, "tx": 2000, "proxyUp": 100, "proxyDown": 200},
+                                    "rx": 1000, "tx": 2000, "proxyUp": 100, "proxyDown": 200, "proxySampled": 1},
       "UTC bucket keeps filtered proxy counts separate from whole-server totals and NIC bytes")
 check(_timeline["buckets"][1]["rx"] is None and _timeline["buckets"][1]["tx"] is None
       and _timeline["buckets"][1]["proxyUp"] == 0 and _timeline["buckets"][1]["up"] == 7
       and _timeline["buckets"][2]["rx"] == 0 and _timeline["buckets"][2]["tx"] == 0,
       "UTC timeline distinguishes missing NIC samples from recorded zero traffic")
 check(_timeline["matched"] == {"up": 12, "down": 21, "conns": 3}
-      and _timeline["total"] == {"up": 800, "down": 1000} and _timeline["nic"]["sampled"] == 2,
+      and _timeline["total"] == {"up": 800, "down": 1000, "sampled": 2} and _timeline["nic"]["sampled"] == 2,
       "timeline summaries cover the selected window and report sampled NIC hours")
 _legacy = A.query_traffic({k: v for k, v in _params.items() if k != "timeline"})
 check("buckets" not in _legacy and "truncated" not in _legacy and len(_legacy["rows"]) == 2
@@ -959,7 +959,7 @@ _long = A.query_traffic(dict(_params, end=_start + 5001 * 3600, limit=1))
 check(len(_long["buckets"]) == 5000 and _long["truncated"]
       and _long["buckets"][0]["t"] == _start + 3600 and _long["buckets"][-1]["t"] == _start + 5000 * 3600,
       "timeline retains the newest 5000 UTC hours and signals truncation independently of row limit")
-check(_long["total"] == {"up": 5001, "down": 10002} and _long["nic"]["sampled"] == 5001
+check(_long["total"] == {"up": 5001, "down": 10002, "sampled": 5001} and _long["nic"]["sampled"] == 5001
       and _long["nic"]["rx"] == 15003,
       "truncated timeline retains full-window totals and NIC coverage")
 check(_long["matched"] == {"up": 28, "down": 30, "conns": 2}
@@ -998,16 +998,22 @@ with _patch.object(A, "db_connect", side_effect=failed_connect):
         check(_retry.buckets[_retry_key] == [7, 9, 2] and _retry.totals[H] == [7, 9]
               and _retry.nic[H] == [10, 12], "failed flush restores every counter alongside new samples")
 _pending_buckets = _retry.buckets
+_paused_state = A.load_collection_state()
+check(_paused_state["paused"] and _paused_state["pause_since"] > 0
+      and _paused_state["gaps"][-1]["precision"] == "pending" and _paused_state["last_commit"] is None,
+      "first failed commit persists a bounded open pause interval")
 _retry.sample({"uploadTotal": 9999, "downloadTotal": 9999,
                "connections": [conn(99, "2.2.2.2", "new-host.example", 9999, 9999)]}, H + 7200)
 _retry.sample_nic({"eth0": (9999, 9999)}, H + 7200)
 check(_retry.flush_paused and _retry.buckets is _pending_buckets and len(_retry.buckets) == 1
       and list(_retry.nic) == [H], "failed database pauses new detail and NIC samples with a bounded retry batch")
-with _patch.object(A, "db_connect", side_effect=A.sqlite3.OperationalError("still unavailable")):
+with _patch.object(A, "db_connect", side_effect=A.sqlite3.OperationalError("still unavailable")), \
+        _patch.object(_retry, "persist_collection", wraps=_retry.persist_collection) as _persist_retry:
     try:
         _retry.flush()
     except A.sqlite3.OperationalError:
-        check(_retry.buckets is _pending_buckets, "repeated flush failure reuses the retained batch without copying")
+        check(_retry.buckets is _pending_buckets and not _persist_retry.called,
+              "repeated flush failure reuses retained batch and avoids repeated state writes")
 # 在 traffic 已写入后，让 total 写入失败，验证整批事务回滚和重试。
 _with_failure = _real_connect()
 _with_failure.execute("CREATE TRIGGER fail_total BEFORE INSERT ON total BEGIN SELECT RAISE(ABORT, 'temporary failure'); END")
@@ -1020,9 +1026,18 @@ except A.sqlite3.DatabaseError:
     _verify = _real_connect()
     check(_verify.execute("SELECT COUNT(*) FROM traffic").fetchone()[0] == 0
           and _retry.buckets[_retry_key] == [7, 9, 2], "partial transaction rolls back and retains its complete batch")
-    _verify.execute("DROP TRIGGER fail_total")
-    _verify.commit()
     _verify.close()
+_saved_collector = A.COLLECTOR
+A.COLLECTOR = _retry
+_paused_query = A.query_traffic({"start": H, "end": H + 3600})
+check(_paused_query["collection"]["paused"] and _paused_query["collection"]["running"]
+      and _paused_query["total"]["sampled"] == 0,
+      "traffic query exposes collector state alongside readable committed data")
+A.COLLECTOR = _saved_collector
+_verify = _real_connect()
+_verify.execute("DROP TRIGGER fail_total")
+_verify.commit()
+_verify.close()
 _flush_threads = [threading.Thread(target=_retry.flush) for _ in range(4)]
 for _thread in _flush_threads:
     _thread.start()
@@ -1036,11 +1051,96 @@ check(not any(t.is_alive() for t in _flush_threads) and not _retry.buckets and n
       and _verify.execute("SELECT rx,tx FROM nic").fetchall() == [(10, 12)],
       "concurrent flush retries commit counters once and restore sampling with retained baselines")
 _verify.close()
+_recovered_state = A.load_collection_state()
+check(not _recovered_state["paused"] and _recovered_state["last_commit"] > 0
+      and _recovered_state["gaps"][-1]["precision"] == "estimated"
+      and _recovered_state["gaps"][-1]["end"] >= _recovered_state["gaps"][-1]["start"],
+      "successful commit persists recovery interval and last committed timestamp")
+with _patch.object(A, "START_TS", _recovered_state["last_commit"] + 10):
+    _restarted = A.TrafficCollector()
+check(_restarted.collection["gaps"][-1]["precision"] == "unknown"
+      and _restarted.collection["gaps"][-1]["end"] == _recovered_state["last_commit"] + 10,
+      "collector restart retains earlier history and marks uncommitted restart coverage unknown")
+with _patch.object(A, "write", side_effect=OSError("state storage unavailable")):
+    _retry.persist_collection()
+check(not _retry.collection["persisted"] and not _retry.flush_paused,
+      "state-file failure remains visible without repeating committed traffic")
 _retry.sample({"uploadTotal": 1010, "downloadTotal": 2020, "connections": []}, H + 7200)
 _retry.sample_nic({"eth0": (110, 220)}, H + 7200)
 check(_retry.totals[H + 7200] == [10, 20] and _retry.nic[H + 7200] == [10, 20]
       and sum(values[0] for values in _retry.buckets.values()) == 10,
       "resumed sampling recovers cumulative proxy and NIC totals across the paused window")
+_zero = _real_connect()
+with _zero:
+    _zero.execute("INSERT INTO total(hour,up,down) VALUES(?,?,?)", (H + 10800, 0, 0))
+_zero.close()
+_zero_query = A.query_traffic({"start": H + 10800, "end": H + 14400, "timeline": True})
+_missing_query = A.query_traffic({"start": H + 14400, "end": H + 18000, "timeline": True})
+check(_zero_query["total"]["sampled"] == 1 and _zero_query["buckets"][0]["proxySampled"] == 1
+      and _zero_query["total"]["up"] == 0 and _missing_query["total"]["sampled"] == 0,
+      "numeric proxy coverage distinguishes recorded zero traffic from an empty interval")
+_saved_history = dict(_recovered_state, paused=True, pause_since=time.time(),
+                      gaps=[{"start": time.time(), "end": None, "precision": "pending"}])
+A.write(A.TRAFFIC_DB + ".state.json", json.dumps(_saved_history))
+_interrupted = A.TrafficCollector()
+check(not _interrupted.collection["paused"] and _interrupted.collection["gaps"][-1]["precision"] == "unknown",
+      "restart closes an interrupted pause while keeping its unrecoverable difference explicit")
+_saved_history.update(paused=False, gaps=[{"start": H + i, "end": H + i + 1, "precision": "estimated"} for i in range(100)])
+A.write(A.TRAFFIC_DB + ".state.json", json.dumps(_saved_history))
+check(len(A.load_collection_state()["gaps"]) == 32 and A.load_collection_state()["truncated"],
+      "persisted gap history has a fixed capacity and signals omitted earlier intervals")
+A.TRAFFIC_DB = os.path.join(SB, "source-state.db")
+_source = A.TrafficCollector()
+_source.tot = (1000, 2000)
+_source.nic_prev = {"eth0": (100, 200)}
+with _patch.object(_source, "persist_collection", wraps=_source.persist_collection) as _source_persist:
+    _source.proxy_failed(H)
+    _source.proxy_failed(H + 10)
+    check(not _source_persist.called and _source.tot is None and not _source.flush_paused,
+          "short proxy-source failures record one memory gap without transition disk writes")
+    _source.sample_nic({"eth0": (110, 220)}, H + 20)
+    _source.proxy_failed(H + 31)
+    _source.proxy_failed(H + 61)
+    check(_source_persist.call_count == 1 and _source.nic[H] == [10, 20]
+          and A.load_collection_state()["gaps"][-1]["source"] == "proxy",
+          "continuous proxy outage persists once while NIC sampling continues independently")
+    _source.proxy_recovered(H + 62)
+    check(_source_persist.call_count == 2 and _source.collection["proxy_unavailable_since"] is None
+          and A.load_collection_state()["gaps"][-1]["end"] == H + 62
+          and A.load_collection_state()["gaps"][-1]["precision"] == "unknown",
+          "source recovery closes its persisted proxy-only gap with unknown cumulative difference")
+_source.error = "http://operator:credential@example.invalid/secret"
+A.COLLECTOR = _source
+check("credential" not in json.dumps(A.traffic_info()) and "credential" not in json.dumps(A.collection_info()),
+      "reported collector errors use fixed status text instead of credential-bearing exception messages")
+A.COLLECTOR = _saved_collector
+with _patch.object(_source, "persist_collection", wraps=_source.persist_collection) as _source_persist, \
+        _patch.object(A, "write", side_effect=OSError("state disk unavailable")):
+    _source.proxy_failed(H + 100)
+    _source.proxy_failed(H + 131)
+    _source.proxy_failed(H + 161)
+    check(_source_persist.call_count == 1 and not _source.collection["persisted"],
+          "unavailable state storage does not trigger a write on every failed source poll")
+_wired = A.TrafficCollector()
+with _patch.object(A, "traffic_conf", return_value={}), _patch.object(A, "traffic_enabled", return_value=True), \
+        _patch.object(_wired, "sample_nic"), _patch.object(A.time, "sleep", side_effect=StopIteration), \
+        _patch.object(_wired, "fetch", side_effect=RuntimeError("http://operator:credential@example.invalid/")):
+    try:
+        _wired.run()
+    except StopIteration:
+        pass
+check(_wired.source_failed_since is not None and _wired.collection["gaps"][-1]["source"] == "proxy"
+      and "credential" not in _wired.error,
+      "collector run loop turns actual fetch failure into a sanitized proxy-only gap")
+with _patch.object(A, "traffic_conf", return_value={}), _patch.object(A, "traffic_enabled", return_value=True), \
+        _patch.object(_wired, "sample_nic"), _patch.object(A.time, "sleep", side_effect=StopIteration), \
+        _patch.object(_wired, "fetch", return_value={"uploadTotal": 0, "downloadTotal": 0, "connections": []}):
+    try:
+        _wired.run()
+    except StopIteration:
+        pass
+check(_wired.source_failed_since is None and _wired.collection["gaps"][-1]["end"] is not None,
+      "collector run loop closes the proxy gap after the source recovers")
 A.TRAFFIC_DB, A._DB_READY = _saved_db, _saved_ready
 
 # ---------------- Top-N 高基数与并列稳定顺序
