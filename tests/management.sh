@@ -73,6 +73,120 @@ servwebinstall
 check 'unchanged app avoids duplicate website restart' "$(wc -l < "$fixture/restarts" | tr -d ' ')" 1
 APP_DOWNLOAD_FAIL=1 servwebinstall
 check 'failed app download preserves installed version' "$? $(grep -c current "$keep_path/app.js")" '1 1'
+# 本地订阅保留可用的单段字符，拒绝点目录和目录分隔符。
+source <(sed -n '/^sbsubtokenok(){/,/^}/p' sb.sh)
+for value in 'fixture-uuid' '中文订阅' 'a_b.~!$&()+,;=:@' '-fixture'; do
+sbsubtokenok "$value"
+check "subscription accepts ordinary single component [$value]" "$?" 0
+done
+for value in '' '.' '..' 'nested/fixture' 'nested\fixture' $'line\nfixture'; do
+sbsubtokenok "$value"
+check 'subscription rejects invalid directory component' "$?" 1
+done
+mkdir -p "$fixture/subconfig" "$fixture/websbox/previous" "$fixture/outside" "$fixture/local.d"
+for subfile in clmi.yaml sbox.json jhsub.txt; do printf 'fixture\n' > "$fixture/subconfig/$subfile"; done
+source <(sed -n '/^ipsub(){/,/^vmesscfadd(){/ { /^vmesscfadd(){/d; p; }' sb.sh | sed "s#/etc/s-box#$fixture/subconfig#g;s#/root/websbox#$fixture/websbox#g;s#/etc/local.d#$fixture/local.d#g")
+green(){ :; }; red(){ :; }; yellow(){ :; }; sleep(){ :; }; pgrep(){ return 1; }
+readp(){
+if [[ $1 == *'请选择'* ]]; then printf -v "$2" '%s' "${SUB_MENU:-2}"; else printf -v "$2" '%s' "$TOKEN_INPUT"; fi
+}
+busybox(){ :; }; busybox-extras(){ :; }; crontab(){ :; }; rc-update(){ :; }; sbshare(){ :; }; sb(){ :; }
+sbcron="$fixture/cron"
+printf 'previous\n' > "$fixture/subconfig/subtoken.log"
+TOKEN_INPUT='nested/fixture' ipsub >/dev/null 2>&1
+check 'invalid new subscription preserves saved token and old directory' "$? $(cat "$fixture/subconfig/subtoken.log") $([[ -d $fixture/websbox/previous ]] && echo present)" '1 previous present'
+printf 'occupied\n' > "$fixture/websbox/occupied"
+TOKEN_INPUT=occupied ipsub >/dev/null 2>&1
+check 'occupied new path preserves saved token and old directory' "$? $(cat "$fixture/subconfig/subtoken.log") $([[ -d $fixture/websbox/previous ]] && echo present)" '1 previous present'
+sb_share_json(){ printf '{"inbounds":[]}\n'; }
+jq(){ return 1; }
+TOKEN_INPUT='' ipsub >/dev/null 2>&1
+check 'missing UUID refuses default subscription before clearing old path' "$? $(cat "$fixture/subconfig/subtoken.log") $([[ -d $fixture/websbox/previous ]] && echo present)" '1 previous present'
+printf '../outside\n' > "$fixture/subconfig/subtoken.log"
+TOKEN_INPUT='普通订阅&v=1' ipsub >/dev/null 2>&1
+check 'invalid legacy token refuses rotation without deleting outside directory' "$? $(cat "$fixture/subconfig/subtoken.log") $([[ -d $fixture/outside ]] && echo present)" '1 ../outside present'
+printf 'previous\n' > "$fixture/subconfig/subtoken.log"
+printf 'private fixture\n' > "$fixture/websbox/previous/retained"
+mv(){
+if [[ ${TOKEN_SAVE_FAIL:-0} == 1 && ${@: -1} == "$fixture/subconfig/subtoken.log" ]]; then return 1; fi
+command mv "$@"
+}
+TOKEN_INPUT='普通订阅&v=1' TOKEN_SAVE_FAIL=1 ipsub >/dev/null 2>&1
+check 'failed token publication restores previous directory and configuration' "$? $(cat "$fixture/subconfig/subtoken.log") $(cat "$fixture/websbox/previous/retained") $([[ -e $fixture/websbox/'普通订阅&v=1' ]] && echo present || echo absent)" '1 previous private fixture absent'
+check 'failed token publication removes staged token file' "$(find "$fixture/subconfig" -name '.subtoken.*' | wc -l | tr -d ' ')" 0
+mkdir "$fixture/websbox/occupied-directory"
+TOKEN_INPUT=occupied-directory ipsub >/dev/null 2>&1
+check 'occupied new directory preserves previous subscription' "$? $(cat "$fixture/subconfig/subtoken.log") $(cat "$fixture/websbox/previous/retained")" '1 previous private fixture'
+TOKEN_INPUT='普通订阅&v=1' ipsub >/dev/null 2>&1
+check 'ordinary subscription creates its links and removes old directory' "$? $([[ -e $fixture/websbox/'普通订阅&v=1'/sbox.json ]] && echo present) $([[ -d $fixture/websbox/previous ]] && echo present || echo absent)" '0 present absent'
+check 'successful rotation retains existing subscription contents' "$(cat "$fixture/websbox/普通订阅&v=1/retained")" 'private fixture'
+TOKEN_INPUT='普通订阅&v=1' ipsub >/dev/null 2>&1
+check 'same token keeps existing directory contents' "$? $(cat "$fixture/websbox/普通订阅&v=1/retained")" '0 private fixture'
+printf 'occupied\n' > "$fixture/subconfig/subtoken.log"
+TOKEN_INPUT=another ipsub >/dev/null 2>&1
+check 'saved ordinary file refuses token rotation' "$? $(cat "$fixture/subconfig/subtoken.log") $([[ -f $fixture/websbox/occupied ]] && echo present)" '1 occupied present'
+unset -f mv
+ln -s "$fixture/outside" "$fixture/websbox/linked"
+if [[ -L $fixture/websbox/linked ]]; then
+printf 'linked\n' > "$fixture/subconfig/subtoken.log"
+SUB_MENU=3 ipsub >/dev/null 2>&1
+check 'saved subscription symlink is refused before link creation' "$? $([[ -e $fixture/outside/sbox.json ]] && echo present || echo absent)" '1 absent'
+else
+echo 'SKIP native symlink check unavailable in this environment'
+fi
+printf '../outside\n' > "$fixture/subconfig/subtoken.log"
+(SUB_MENU=4 ipsub) >/dev/null 2>&1
+check 'uninstall clears invalid token and preserves outside directory' "$? $([[ -e $fixture/subconfig/subtoken.log || -e $fixture/websbox ]] && echo present || echo absent) $([[ -d $fixture/outside ]] && echo present)" '0 absent present'
+TOKEN_INPUT=reinstalled ipsub >/dev/null 2>&1
+check 'clean reinstall succeeds after invalid legacy token removal' "$? $(cat "$fixture/subconfig/subtoken.log")" '0 reinstalled'
+apk(){ :; }
+TOKEN_INPUT=alpine-fixture ipsub >/dev/null 2>&1
+check 'Alpine subscription startup is written inside fixture' "$? $([[ -f $fixture/local.d/alpinesub.start ]] && echo present)" '0 present'
+(SUB_MENU=4 ipsub) >/dev/null 2>&1
+check 'Alpine uninstall removes fixture startup script' "$? $([[ -e $fixture/local.d/alpinesub.start ]] && echo present || echo absent)" '0 absent'
+unset -f apk
+# URL 输出将目录名交给 jq 编码，编码失败时不展示不完整的链接。
+show_subscription_urls(){
+source <(sed -n '/^if \[ -s \/etc\/s-box\/subport.log \]; then/,/^if \[ "\$argoym" = "已开启" \]; then/ { /^if \[ "\$argoym" = "已开启" \]; then/d; p; }' sb.sh | sed "s#/etc/s-box#$fixture/subconfig#g")
+}
+printf '18080\n' > "$fixture/subconfig/subport.log"
+printf 'fixture.invalid\n' > "$fixture/subconfig/server_ip.log"
+printf '订阅 #?%%\n' > "$fixture/subconfig/subtoken.log"
+ps(){ printf 'fixture 18080\n'; }
+jq(){
+[[ $* == '-sRr @uri' && $(cat) == '订阅 #?%' ]] || return 1
+printf '%%E8%%AE%%A2%%E9%%98%%85%%20%%23%%3F%%25\n'
+return "${URI_FAIL:-0}"
+}
+url_output=$(show_subscription_urls)
+check 'subscription output uses encoded directory segment for every link' "$(grep -c 'http://fixture.invalid:18080/%E8%AE%A2%E9%98%85%20%23%3F%25/' <<< "$url_output")" 3
+url_output=$(URI_FAIL=1 show_subscription_urls)
+check 'failed URI encoding omits incomplete subscription URLs' "$url_output" ''
+unset -f ps
+# Serv00 脚本更新的失败、语法校验和重试均只使用临时文件。
+source <(sed -n '/^servscriptupdate(){/,/^}/p' serv00.sh)
+curl(){
+local output
+while [[ $# -gt 0 ]]; do
+if [[ $1 == -o ]]; then output=$2; shift; fi
+shift
+done
+printf '%s\n' "${SCRIPT_CONTENT:-}" > "$output"
+return "${SCRIPT_FAIL:-0}"
+}
+printf '#!/bin/bash\necho previous\n' > "$fixture/serv-script"
+mkdir "$fixture/script-directory"
+SCRIPT_CONTENT=$'#!/bin/bash\necho updated' servscriptupdate https://fixture.invalid/script "$fixture/script-directory"
+check 'Serv00 update refuses directory target before staging' "$? $(find "$fixture/script-directory" -mindepth 1 | wc -l | tr -d ' ')" '1 0'
+SCRIPT_CONTENT=$'#!/bin/bash\necho partial' SCRIPT_FAIL=22 servscriptupdate https://fixture.invalid/script "$fixture/serv-script"
+check 'partial script download preserves installed file' "$? $(bash "$fixture/serv-script")" '1 previous'
+SCRIPT_CONTENT=$'#!/bin/bash\nif then' servscriptupdate https://fixture.invalid/script "$fixture/serv-script" 2>/dev/null
+check 'invalid shell syntax preserves installed file' "$? $(bash "$fixture/serv-script")" '1 previous'
+SCRIPT_CONTENT=$'echo missing-shebang' servscriptupdate https://fixture.invalid/script "$fixture/serv-script"
+check 'unexpected shell download preserves installed file' "$? $(bash "$fixture/serv-script")" '1 previous'
+SCRIPT_CONTENT=$'#!/bin/bash\necho updated' servscriptupdate https://fixture.invalid/script "$fixture/serv-script"
+check 'retry with validated script succeeds' "$? $(bash "$fixture/serv-script")" '0 updated'
+check 'Serv00 script update cleans temporary files' "$(find "$fixture" -name '.serv-script.*' | wc -l | tr -d ' ')" 0
 # Python 下载校验只解析 AST，不执行下载内容。
 source <(sed -n '/^sbupdate_agent(){/,/^}/p' sb.sh)
 python3(){ python "$@"; }

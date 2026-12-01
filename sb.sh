@@ -3591,18 +3591,66 @@ sb
 fi
 }
 
+sbsubtokenok(){
+[[ -n $1 && $1 != . && $1 != .. && $1 != */* && $1 != *\\* && $1 != *[[:cntrl:]]* ]]
+}
+
 ipsub(){
 subtokenipsub(){
+local token_stage oldsubtoken token_moved=0
+if [[ -L /root/websbox || ( -e /root/websbox && ! -d /root/websbox ) ]]; then
+red "订阅根目录不能使用符号链接，请检查本地订阅目录"
+return 1
+fi
 echo
 readp "输入订阅链接路径密码（回车表示使用当前UUID）：" menu
 if [ -z "$menu" ]; then
-subtoken="$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.inbounds[0].users[0].uuid')"
+subtoken=$(sb_share_json /etc/s-box/sb.json | jq -er '.inbounds[0].users[0].uuid | select(type == "string" and length > 0)') || {
+red "无法读取当前UUID，请检查配置或输入订阅路径密码"
+return 1
+}
 else
 subtoken="$menu"
 fi
-oldsubtoken=$(cat /etc/s-box/subtoken.log 2>/dev/null)
-[ -n "$oldsubtoken" ] && rm -rf /root/websbox/"$oldsubtoken"
-echo $subtoken > /etc/s-box/subtoken.log
+if ! sbsubtokenok "$subtoken"; then
+red "订阅路径密码须为非空的单个目录名，不能含斜线、控制字符或使用点目录"
+return 1
+fi
+oldsubtoken=''
+if [[ -e /etc/s-box/subtoken.log ]]; then
+oldsubtoken=$(cat /etc/s-box/subtoken.log 2>/dev/null) || return 1
+fi
+if [[ -n $oldsubtoken ]] && ! sbsubtokenok "$oldsubtoken"; then
+red "已保存的订阅路径无效，请先卸载本地IP订阅再重新安装"
+return 1
+fi
+if [[ -n $oldsubtoken && ( -L /root/websbox/"$oldsubtoken" || ( -e /root/websbox/"$oldsubtoken" && ! -d /root/websbox/"$oldsubtoken" ) ) ]]; then
+red "已保存的订阅路径被符号链接或普通文件占用，请先卸载本地IP订阅再重新安装"
+return 1
+fi
+if [[ $subtoken != "$oldsubtoken" && ( -e /root/websbox/"$subtoken" || -L /root/websbox/"$subtoken" ) ]]; then
+red "新的订阅路径已被占用，请更换路径密码或先卸载本地IP订阅"
+return 1
+fi
+token_stage=$(mktemp /etc/s-box/.subtoken.XXXXXXXX) || return 1
+if ! printf '%s\n' "$subtoken" > "$token_stage"; then
+rm -f -- "$token_stage"
+return 1
+fi
+if [[ -n $oldsubtoken && $oldsubtoken != "$subtoken" && -d /root/websbox/"$oldsubtoken" ]]; then
+if ! mv -T -- /root/websbox/"$oldsubtoken" /root/websbox/"$subtoken"; then
+rm -f -- "$token_stage"
+return 1
+fi
+token_moved=1
+fi
+if ! mv -f -- "$token_stage" /etc/s-box/subtoken.log; then
+if [[ $token_moved == 1 ]] && ! mv -T -- /root/websbox/"$subtoken" /root/websbox/"$oldsubtoken"; then
+red "订阅路径回滚失败，请检查本地订阅目录并卸载重装"
+fi
+rm -f -- "$token_stage"
+return 1
+fi
 green "订阅链接路径密码：$(cat /etc/s-box/subtoken.log 2>/dev/null)"
 }
 subportipsub(){
@@ -3626,9 +3674,9 @@ yellow "4：卸载本地IP订阅链接"
 yellow "0：返回上层"
 readp "请选择【0-4】：" menu
 if [ "$menu" = "1" ]; then
-subtokenipsub && subportipsub
+subtokenipsub && subportipsub || return 1
 elif [ "$menu" = "2" ];then
-subtokenipsub
+subtokenipsub || return 1
 elif [ "$menu" = "3" ];then
 subportipsub
 elif [ "$menu" = "4" ];then
@@ -3637,7 +3685,8 @@ crontab -l 2>/dev/null > "$sbcron"
 sed -i '/websbox/d' "$sbcron"
 crontab "$sbcron" >/dev/null 2>&1
 : > "$sbcron"
-rm -rf /root/websbox
+rm -rf /root/websbox || return 1
+rm -f /etc/s-box/subtoken.log || return 1
 rm -rf /etc/local.d/alpinesub.start
 green "本地IP订阅链接已卸载完成" && sleep 3 && exit
 else
@@ -3645,11 +3694,22 @@ changeserv
 fi
 echo
 green "请稍后…………"
+local subtoken
+subtoken=$(cat /etc/s-box/subtoken.log 2>/dev/null)
+if ! sbsubtokenok "$subtoken" || [[ -L /root/websbox || -L /root/websbox/"$subtoken" ]]; then
+red "已保存的订阅路径无效，请重新设置订阅链接路径密码"
+return 1
+fi
 kill -15 $(pgrep -f 'websbox' 2>/dev/null) >/dev/null 2>&1
-mkdir -p /root/websbox/"$(cat /etc/s-box/subtoken.log 2>/dev/null)"
-ln -sf /etc/s-box/clmi.yaml /root/websbox/"$(cat /etc/s-box/subtoken.log 2>/dev/null)"/clmi.yaml
-ln -sf /etc/s-box/sbox.json /root/websbox/"$(cat /etc/s-box/subtoken.log 2>/dev/null)"/sbox.json
-ln -sf /etc/s-box/jhsub.txt /root/websbox/"$(cat /etc/s-box/subtoken.log 2>/dev/null)"/jhsub.txt
+mkdir -p /root/websbox/"$subtoken" || return 1
+local subfile
+for subfile in clmi.yaml sbox.json jhsub.txt; do
+if [[ -d /root/websbox/"$subtoken"/"$subfile" && ! -L /root/websbox/"$subtoken"/"$subfile" ]]; then
+red "订阅文件位置被目录占用，请检查本地订阅目录"
+return 1
+fi
+ln -sfn /etc/s-box/"$subfile" /root/websbox/"$subtoken"/"$subfile" || return 1
+done
 if command -v apk >/dev/null 2>&1; then
 busybox-extras httpd -f -p "$(cat /etc/s-box/subport.log 2>/dev/null)" -h /root/websbox > /dev/null 2>&1 &
 else
@@ -4738,10 +4798,12 @@ showsubport=$(cat /etc/s-box/subport.log)
 if ps -ef 2>/dev/null | grep "$showsubport" | grep -v grep >/dev/null; then
 showsubtoken=$(cat /etc/s-box/subtoken.log 2>/dev/null)
 subip=$(cat /etc/s-box/server_ip.log 2>/dev/null)
+if sbsubtokenok "$showsubtoken" && showsubtoken=$(printf '%s' "$showsubtoken" | jq -sRr @uri) && [[ -n $showsubtoken ]]; then
 suburl="$subip:$showsubport/$showsubtoken"
 echo "Clash/Mihomo本地IP订阅地址：http://$suburl/clmi.yaml"
 echo "Sing-box本地IP订阅地址：http://$suburl/sbox.json"
 echo "聚合协议本地IP订阅地址：http://$suburl/jhsub.txt"
+fi
 fi
 fi
 if [ "$argoym" = "已开启" ]; then

@@ -1425,13 +1425,24 @@ okip(){
     echo "$IP"
     }
 
+servscriptupdate(){
+local url=$1 target=$2 tmp
+[[ ! -d $target ]] || return 1
+tmp=$(mktemp "${target%/*}/.serv-script.XXXXXXXX") || return 1
+if ! curl -fsSL --retry 2 --connect-timeout 15 --max-time 120 -o "$tmp" "$url" ||
+   [[ $(head -n 1 "$tmp") != '#!/bin/bash' ]] || ! bash -n "$tmp" ||
+   ! chmod 700 "$tmp" || ! mv -f -- "$tmp" "$target"; then
+rm -f -- "$tmp"
+return 1
+fi
+}
+
 fastrun(){
 if [[ -e $WORKDIR/config.json ]]; then
   COMMAND="sb"
   SCRIPT_PATH="$HOME/bin/$COMMAND"
-  mkdir -p "$HOME/bin"
-  curl -Ls ${SBYG_SOURCE}/serv00.sh > "$SCRIPT_PATH"
-  chmod +x "$SCRIPT_PATH"
+  mkdir -p "$HOME/bin" || return 1
+  servscriptupdate "$SBYG_SOURCE/serv00.sh" "$SCRIPT_PATH" || { red "脚本下载或校验失败，请重试更新"; return 1; }
 if [[ ":$PATH:" != *":$HOME/bin:"* ]]; then
     echo 'export PATH="$HOME/bin:$PATH"' >> "$HOME/.bashrc"
     grep -qxF 'source ~/.bashrc' ~/.bash_profile 2>/dev/null || echo 'source ~/.bashrc' >> ~/.bash_profile
@@ -1439,7 +1450,7 @@ if [[ ":$PATH:" != *":$HOME/bin:"* ]]; then
 fi
 if [ "$hona" = "serv00" ]; then
 servwebinstall || { red "管理网页更新失败"; exit 1; }
-curl -sSL ${SBYG_SOURCE}/serv00keep.sh -o serv00keep.sh && chmod +x serv00keep.sh
+servscriptupdate "$SBYG_SOURCE/serv00keep.sh" "$HOME/serv00keep.sh" || { red "保活脚本下载或校验失败，请重试更新"; return 1; }
 fi
 curl -sL ${SBYG_SOURCE}/index.html -o "$FILE_PATH"/index.html
 curl -sL ${SBYG_SOURCE}/sversion | awk -F "更新内容" '{print $1}' | head -n 1 > $WORKDIR/v

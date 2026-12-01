@@ -15,6 +15,7 @@ import errno
 import functools
 import gzip
 import hashlib
+import heapq
 import hmac
 import io
 import ipaddress
@@ -35,7 +36,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 import uuid as uuidlib
 import zlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -45,7 +46,7 @@ try:
 except ImportError:  # 极少数精简系统的 python3 不带 sqlite3，流量统计不可用
     sqlite3 = None
 
-VERSION = "1.4.12"
+VERSION = "1.4.13"
 START_TS = time.time()  # 进程启动时间：重启后拒绝启动前签发的请求（内存中的 nonce 表已清空，防止重放）
 UPDATE_BASE = os.environ.get("SB_UPDATE_BASE", "https://raw.githubusercontent.com/yixuexiaoao/sing-box-yg/main")
 SB_SCRIPT = os.environ.get("SB_SCRIPT", "/usr/bin/sb")
@@ -143,6 +144,7 @@ def run(cmd, timeout=60, data=None, shell=False):
         return p.returncode, out
     except subprocess.TimeoutExpired:
         p.kill()
+        p.wait()
         return 124, b"timeout"
     except OSError as e:
         return 127, str(e).encode()
@@ -640,8 +642,8 @@ def query_stats(p):
             d["count"] += 1
             d["ips"].add(r["src"])
             d["last"] = r["t"]
-    ips = sorted(by_ip.values(), key=lambda x: -x["count"])
-    dests = sorted(by_dest.values(), key=lambda x: -x["count"])
+    ips = heapq.nlargest(top, by_ip.values(), key=lambda x: x["count"])
+    dests = heapq.nlargest(top, by_dest.values(), key=lambda x: x["count"])
     return {
         "hours": hours,
         "conns": len(recs),
@@ -916,6 +918,30 @@ LINK_FILES = (("vless-reality", "vl_reality.txt"), ("vmess-ws", "vm_ws.txt"), ("
               ("hysteria2", "hy2.txt"), ("tuic5", "tuic5.txt"), ("anytls", "an.txt"))
 
 
+def read_subtoken():
+    token = read(os.path.join(SB_DIR, "subtoken.log"))
+    if token.endswith("\n"):
+        token = token[:-1]
+        if token.endswith("\r"):
+            token = token[:-1]
+    return token
+
+
+def subscription_path(token):
+    """订阅令牌只能指向网页根目录中的普通单段目录。"""
+    if (not token or token in (".", "..") or "/" in token or "\\" in token or
+            any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in token)):
+        raise ValueError("订阅路径异常，请先卸载并重新配置本地订阅")
+    root = os.path.abspath(WEB_DIR)
+    path = os.path.join(root, token)
+    if (os.path.islink(root) or os.path.islink(path) or
+            (os.path.lexists(root) and not os.path.isdir(root)) or
+            os.path.dirname(os.path.realpath(path)) != os.path.realpath(root) or
+            (os.path.lexists(path) and not os.path.isdir(path))):
+        raise ValueError("订阅目录异常，请先卸载并重新配置本地订阅")
+    return path
+
+
 def get_links(_p=None):
     links = []
     for name, fn in LINK_FILES:
@@ -923,11 +949,15 @@ def get_links(_p=None):
         if v:
             links.append({"name": name, "link": v})
     subs = []
-    token = read(os.path.join(SB_DIR, "subtoken.log")).strip()
+    token = read_subtoken()
     port = read(os.path.join(SB_DIR, "subport.log")).strip()
     ip = read(os.path.join(SB_DIR, "server_ip.log")).strip()
-    if token and port and os.path.isdir(os.path.join(WEB_DIR, token)):
-        base = "http://%s:%s/%s" % (ip, port, token)
+    try:
+        local_sub = subscription_path(token) if token else ""
+    except ValueError:
+        local_sub = ""
+    if local_sub and port and os.path.isdir(local_sub):
+        base = "http://%s:%s/%s" % (ip, port, quote(token, safe=""))
         subs += [{"name": "Clash/Mihomo订阅", "link": base + "/clmi.yaml"},
                  {"name": "Sing-box订阅", "link": base + "/sbox.json"},
                  {"name": "聚合节点订阅", "link": base + "/jhsub.txt"}]
@@ -1036,6 +1066,8 @@ def do_reset(items, regen=True):
             texts[p] = re.sub(pattern, repl, texts[p], count=count)
 
     olduuid = ibs[0]["users"][0]["uuid"]
+    oldtok = read_subtoken()
+    old_subdir = subscription_path(oldtok) if oldtok and ("subtoken" in items or "uuid" in items and oldtok == olduuid) else None
     vm = [i for i in ibs if i.get("type") == "vmess"]
     oldpath = vm[0].get("transport", {}).get("path", "") if vm else ""
     if "uuid" in items:
@@ -1044,7 +1076,7 @@ def do_reset(items, regen=True):
             texts[p] = texts[p].replace(olduuid, new)
         changed["uuid"] = new
         # 订阅路径默认等于UUID，必须一起更换，否则旧订阅链接继续可用
-        if read(os.path.join(SB_DIR, "subtoken.log")).strip() == olduuid:
+        if oldtok == olduuid:
             items.add("subtoken")
         if olduuid in oldpath:  # 默认路径 <uuid>-vm 已随UUID替换
             changed["path"] = oldpath.replace(olduuid, new)
@@ -1079,6 +1111,12 @@ def do_reset(items, regen=True):
                 port_moves.append((ib["type"], old, new))
         changed["ports"] = moved
 
+    if "subtoken" in items and oldtok:
+        newtok = secrets.token_hex(16)
+        new_subdir = subscription_path(newtok)
+        if os.path.lexists(new_subdir):
+            raise RuntimeError("新订阅目录已存在，请重试")
+
     # 写入前备份，写入后用 sing-box check 校验，失败则回滚
     bdir = os.path.join(SB_DIR, "backup", time.strftime("%Y%m%d-%H%M%S"))
     os.makedirs(bdir, exist_ok=True)
@@ -1091,19 +1129,27 @@ def do_reset(items, regen=True):
         for p in paths:
             shutil.copy2(os.path.join(bdir, os.path.basename(p)), p)
         raise RuntimeError("新配置校验失败，已回滚：" + msg[:300])
+    if "subtoken" in items and oldtok:
+        moved_subdir = False
+        try:
+            if os.path.isdir(old_subdir):
+                os.rename(old_subdir, new_subdir)
+                moved_subdir = True
+            write(os.path.join(SB_DIR, "subtoken.log"), newtok + "\n")
+        except OSError:
+            try:
+                if moved_subdir:
+                    os.rename(new_subdir, old_subdir)
+            finally:
+                for path in paths:
+                    shutil.copy2(os.path.join(bdir, os.path.basename(path)), path)
+            raise
+        changed["subtoken"] = newtok
     if "reality" in changed:
         write(os.path.join(SB_DIR, "public.key"), changed["reality"]["public_key"] + "\n")
     for typ, old, new in port_moves:
         if typ in ("hysteria2", "tuic"):
             iptables_retarget(old, new)
-    if "subtoken" in items:
-        oldtok = read(os.path.join(SB_DIR, "subtoken.log")).strip()
-        if oldtok:
-            newtok = secrets.token_hex(16)
-            if os.path.isdir(os.path.join(WEB_DIR, oldtok)):
-                os.rename(os.path.join(WEB_DIR, oldtok), os.path.join(WEB_DIR, newtok))
-            write(os.path.join(SB_DIR, "subtoken.log"), newtok + "\n")
-            changed["subtoken"] = newtok
     _keep_backups(os.path.join(SB_DIR, "backup"), 10)
     svc_restart("sing-box")
     share_cmd = os.environ.get("SB_SHARE_CMD")  # 测试用：替换 sb --share
@@ -1468,6 +1514,8 @@ class TrafficCollector(threading.Thread):
     def __init__(self):
         threading.Thread.__init__(self, daemon=True)
         self.lock = threading.Lock()
+        self.flush_lock = threading.Lock()
+        self.flush_paused = False
         self.seen = {}           # 连接ID -> {up, down, key}
         self.tot = None          # 上次采样的服务器总 (up, down)
         self.buckets = {}        # (hour, src, host, inbound, outbound) -> [up, down, conns]
@@ -1485,6 +1533,8 @@ class TrafficCollector(threading.Thread):
             return json.loads(r.read().decode("utf-8", "replace"))
 
     def sample(self, data, now=None):
+        if self.flush_paused:
+            return
         hour = int((now or time.time()) // 3600 * 3600)
         up_t, down_t = int(data.get("uploadTotal") or 0), int(data.get("downloadTotal") or 0)
         cur = {}
@@ -1495,6 +1545,8 @@ class TrafficCollector(threading.Thread):
                    str(md.get("type") or ""), str(chains[0]) if chains else "")
             cur[str(c.get("id"))] = {"up": int(c.get("upload") or 0), "down": int(c.get("download") or 0), "key": key}
         with self.lock:
+            if self.flush_paused:
+                return
             if self.tot is None:  # 首次采样只建立基线，避免重复计入采集器启动前的流量
                 self.tot, self.seen = (up_t, down_t), cur
                 return
@@ -1526,9 +1578,13 @@ class TrafficCollector(threading.Thread):
             self.tot, self.seen = (up_t, down_t), cur
 
     def sample_nic(self, cur=None, now=None):
+        if self.flush_paused:
+            return
         cur = read_nic() if cur is None else cur
         hour = int((now or time.time()) // 3600 * 3600)
         with self.lock:
+            if self.flush_paused:
+                return
             if self.nic_prev is not None:
                 rx = tx = 0
                 for k, (r, t) in cur.items():
@@ -1549,38 +1605,62 @@ class TrafficCollector(threading.Thread):
         b[2] += conns
 
     def flush(self):
-        with self.lock:
-            buckets, totals, nic = self.buckets, self.totals, self.nic
-            self.buckets, self.totals, self.nic = {}, {}, {}
-            self.last_flush = time.time()
-        if not buckets and not totals and not nic:
-            return
-        con = db_connect()
-        try:
-            with con:
-                if HAS_UPSERT:  # 每行一条语句、批量执行（原先每行 INSERT OR IGNORE + UPDATE 两条）
-                    con.executemany(
-                        "INSERT INTO traffic(hour,src,host,inbound,outbound,up,down,conns) VALUES(?,?,?,?,?,?,?,?)"
-                        " ON CONFLICT(hour,src,host,inbound,outbound) DO UPDATE SET up=up+excluded.up,"
-                        " down=down+excluded.down, conns=conns+excluded.conns",
-                        [k + (u, d, n) for k, (u, d, n) in buckets.items()])
-                    con.executemany("INSERT INTO total(hour,up,down) VALUES(?,?,?) ON CONFLICT(hour) DO UPDATE SET"
-                                    " up=up+excluded.up, down=down+excluded.down", [(h, u, d) for h, (u, d) in totals.items()])
-                    con.executemany("INSERT INTO nic(hour,rx,tx) VALUES(?,?,?) ON CONFLICT(hour) DO UPDATE SET"
-                                    " rx=rx+excluded.rx, tx=tx+excluded.tx", [(h, r, t) for h, (r, t) in nic.items()])
-                else:
-                    for k, (u, d, n) in buckets.items():
-                        con.execute("INSERT OR IGNORE INTO traffic(hour,src,host,inbound,outbound) VALUES(?,?,?,?,?)", k)
-                        con.execute("UPDATE traffic SET up=up+?, down=down+?, conns=conns+? WHERE hour=? AND src=? AND host=?"
-                                    " AND inbound=? AND outbound=?", (u, d, n) + k)
-                    for h, (u, d) in totals.items():
-                        con.execute("INSERT OR IGNORE INTO total(hour) VALUES(?)", (h,))
-                        con.execute("UPDATE total SET up=up+?, down=down+? WHERE hour=?", (u, d, h))
-                    for h, (r, t) in nic.items():
-                        con.execute("INSERT OR IGNORE INTO nic(hour) VALUES(?)", (h,))
-                        con.execute("UPDATE nic SET rx=rx+?, tx=tx+? WHERE hour=?", (r, t, h))
-        finally:
-            con.close()
+        # API 查询和后台线程共享刷新入口，避免重试批次与其它提交交错。
+        with self.flush_lock:
+            with self.lock:
+                buckets, totals, nic = self.buckets, self.totals, self.nic
+                self.buckets, self.totals, self.nic = {}, {}, {}
+                self.last_flush = time.time()
+            if not buckets and not totals and not nic:
+                return
+            con = None
+            try:
+                con = db_connect()
+                with con:
+                    if HAS_UPSERT:  # 每行一条语句、批量执行（原先每行 INSERT OR IGNORE + UPDATE 两条）
+                        con.executemany(
+                            "INSERT INTO traffic(hour,src,host,inbound,outbound,up,down,conns) VALUES(?,?,?,?,?,?,?,?)"
+                            " ON CONFLICT(hour,src,host,inbound,outbound) DO UPDATE SET up=up+excluded.up,"
+                            " down=down+excluded.down, conns=conns+excluded.conns",
+                            [k + (u, d, n) for k, (u, d, n) in buckets.items()])
+                        con.executemany("INSERT INTO total(hour,up,down) VALUES(?,?,?) ON CONFLICT(hour) DO UPDATE SET"
+                                        " up=up+excluded.up, down=down+excluded.down", [(h, u, d) for h, (u, d) in totals.items()])
+                        con.executemany("INSERT INTO nic(hour,rx,tx) VALUES(?,?,?) ON CONFLICT(hour) DO UPDATE SET"
+                                        " rx=rx+excluded.rx, tx=tx+excluded.tx", [(h, r, t) for h, (r, t) in nic.items()])
+                    else:
+                        for k, (u, d, n) in buckets.items():
+                            con.execute("INSERT OR IGNORE INTO traffic(hour,src,host,inbound,outbound) VALUES(?,?,?,?,?)", k)
+                            con.execute("UPDATE traffic SET up=up+?, down=down+?, conns=conns+? WHERE hour=? AND src=? AND host=?"
+                                        " AND inbound=? AND outbound=?", (u, d, n) + k)
+                        for h, (u, d) in totals.items():
+                            con.execute("INSERT OR IGNORE INTO total(hour) VALUES(?)", (h,))
+                            con.execute("UPDATE total SET up=up+?, down=down+? WHERE hour=?", (u, d, h))
+                        for h, (r, t) in nic.items():
+                            con.execute("INSERT OR IGNORE INTO nic(hour) VALUES(?)", (h,))
+                            con.execute("UPDATE nic SET rx=rx+?, tx=tx+? WHERE hour=?", (r, t, h))
+            except Exception as error:
+                # 写入失败后暂停新增采样，防止持续故障令待重试明细无限增长。
+                with self.lock:
+                    self.flush_paused = True
+                    self.error = "flush: %s（采集已暂停，等待数据库恢复）" % str(error)[:200]
+                    for name, pending in (("buckets", buckets), ("totals", totals), ("nic", nic)):
+                        target = getattr(self, name)
+                        if not target:
+                            setattr(self, name, pending)
+                            continue
+                        for key, values in pending.items():
+                            current = target.setdefault(key, [0] * len(values))
+                            for index, value in enumerate(values):
+                                current[index] += value
+                raise
+            finally:
+                if con is not None:
+                    con.close()
+            with self.lock:
+                if self.flush_paused:
+                    # 沿用累计计数基线补回暂停期间总量，细分时间与连接归属精度降低。
+                    self.flush_paused = False
+                    self.error = ""
 
     def run(self):
         while True:
@@ -1592,7 +1672,9 @@ class TrafficCollector(threading.Thread):
                     self.error = "nic: %s" % e
             try:
                 conf = traffic_conf()
-                if traffic_enabled(conf=conf):
+                if self.flush_paused:
+                    pass  # 仍按 FLUSH 周期重试已有批次，期间保留暂停状态反馈。
+                elif traffic_enabled(conf=conf):
                     self.sample(self.fetch(conf))
                     self.error = ""
                 else:
@@ -1606,7 +1688,7 @@ class TrafficCollector(threading.Thread):
                 try:
                     self.flush()
                 except Exception as e:
-                    self.error = "flush: %s" % e
+                    self.error = "flush: %s（采集已暂停，等待数据库恢复）" % str(e)[:200]
             time.sleep(self.INTERVAL)
 
 

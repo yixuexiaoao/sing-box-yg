@@ -969,5 +969,170 @@ _boundary = A.query_traffic(dict(_params, end=_start + 5000 * 3600))
 check(len(_boundary["buckets"]) == 5000 and not _boundary["truncated"], "exactly 5000 UTC hours are complete")
 A.TRAFFIC_DB, A._DB_READY = _old_db, _old_ready
 os.remove(A.API_CONF)
+# ---------------- 刷新失败恢复与并发提交
+_saved_db, _saved_ready = A.TRAFFIC_DB, A._DB_READY
+A.TRAFFIC_DB = os.path.join(SB, "retry-flush.db")
+A._DB_READY = False
+_retry = A.TrafficCollector()
+_retry.tot = (1000, 2000)
+_retry.nic_prev = {"eth0": (100, 200)}
+_retry_key = (H, "1.1.1.1", "retry.example", "in", "out")
+_retry.buckets[_retry_key] = [5, 6, 1]
+_retry.totals[H] = [5, 6]
+_retry.nic[H] = [7, 8]
+_real_connect = A.db_connect
+
+def failed_connect():
+    # 模拟写库期间的新采样，恢复批次必须与它合并。
+    with _retry.lock:
+        _retry.buckets[_retry_key] = [2, 3, 1]
+        _retry.totals[H] = [2, 3]
+        _retry.nic[H] = [3, 4]
+    raise A.sqlite3.OperationalError("temporary database failure")
+
+with _patch.object(A, "db_connect", side_effect=failed_connect):
+    try:
+        _retry.flush()
+        check(False, "database connection failure must be reported")
+    except A.sqlite3.OperationalError:
+        check(_retry.buckets[_retry_key] == [7, 9, 2] and _retry.totals[H] == [7, 9]
+              and _retry.nic[H] == [10, 12], "failed flush restores every counter alongside new samples")
+_pending_buckets = _retry.buckets
+_retry.sample({"uploadTotal": 9999, "downloadTotal": 9999,
+               "connections": [conn(99, "2.2.2.2", "new-host.example", 9999, 9999)]}, H + 7200)
+_retry.sample_nic({"eth0": (9999, 9999)}, H + 7200)
+check(_retry.flush_paused and _retry.buckets is _pending_buckets and len(_retry.buckets) == 1
+      and list(_retry.nic) == [H], "failed database pauses new detail and NIC samples with a bounded retry batch")
+with _patch.object(A, "db_connect", side_effect=A.sqlite3.OperationalError("still unavailable")):
+    try:
+        _retry.flush()
+    except A.sqlite3.OperationalError:
+        check(_retry.buckets is _pending_buckets, "repeated flush failure reuses the retained batch without copying")
+# 在 traffic 已写入后，让 total 写入失败，验证整批事务回滚和重试。
+_with_failure = _real_connect()
+_with_failure.execute("CREATE TRIGGER fail_total BEFORE INSERT ON total BEGIN SELECT RAISE(ABORT, 'temporary failure'); END")
+_with_failure.commit()
+_with_failure.close()
+try:
+    _retry.flush()
+    check(False, "transaction failure must be reported")
+except A.sqlite3.DatabaseError:
+    _verify = _real_connect()
+    check(_verify.execute("SELECT COUNT(*) FROM traffic").fetchone()[0] == 0
+          and _retry.buckets[_retry_key] == [7, 9, 2], "partial transaction rolls back and retains its complete batch")
+    _verify.execute("DROP TRIGGER fail_total")
+    _verify.commit()
+    _verify.close()
+_flush_threads = [threading.Thread(target=_retry.flush) for _ in range(4)]
+for _thread in _flush_threads:
+    _thread.start()
+for _thread in _flush_threads:
+    _thread.join(timeout=10)
+_verify = _real_connect()
+check(not any(t.is_alive() for t in _flush_threads) and not _retry.buckets and not _retry.flush_paused
+      and _retry.tot == (1000, 2000) and _retry.nic_prev == {"eth0": (100, 200)}
+      and _verify.execute("SELECT up,down,conns FROM traffic").fetchall() == [(7, 9, 2)]
+      and _verify.execute("SELECT up,down FROM total").fetchall() == [(7, 9)]
+      and _verify.execute("SELECT rx,tx FROM nic").fetchall() == [(10, 12)],
+      "concurrent flush retries commit counters once and restore sampling with retained baselines")
+_verify.close()
+_retry.sample({"uploadTotal": 1010, "downloadTotal": 2020, "connections": []}, H + 7200)
+_retry.sample_nic({"eth0": (110, 220)}, H + 7200)
+check(_retry.totals[H + 7200] == [10, 20] and _retry.nic[H + 7200] == [10, 20]
+      and sum(values[0] for values in _retry.buckets.values()) == 10,
+      "resumed sampling recovers cumulative proxy and NIC totals across the paused window")
+A.TRAFFIC_DB, A._DB_READY = _saved_db, _saved_ready
+
+# ---------------- Top-N 高基数与并列稳定顺序
+_stats_records = [{"src": "peer-%d" % i, "dst": "host-%d.example:443" % i, "t": H + j}
+                  for i in range(2500) for j in range(i % 5 + 1)]
+with _patch.object(A, "all_records", return_value=_stats_records):
+    _stats = A.query_stats({"hours": 0, "top": 7})
+_expected = ["peer-%d" % i for i in range(4, 2500, 5)][:7]
+check([row["ip"] for row in _stats["ips"]] == _expected
+      and [row["host"] for row in _stats["dests"]] == [ip.replace("peer-", "host-") + ".example" for ip in _expected]
+      and _stats["unique_dests"] == 2500, "Top-N keeps stable tie order and complete high-cardinality totals")
+
+# ---------------- 订阅路径与历史合法令牌
+for _token in ("legacy.token", "中文-订阅", "abc_123", "segment?query"):
+    check(os.path.dirname(A.subscription_path(_token)) == os.path.abspath(A.WEB_DIR),
+          "legacy single-segment subscription token remains valid: " + _token)
+_token_file = os.path.join(SB, "subtoken.log")
+_saved_token = A.read(_token_file)
+_saved_configs = {path: A.read(path) for path in A.conf_paths()}
+A.write(os.path.join(SB, "subport.log"), "8080")
+for _token in (".", "..", "../outside", "a/b", "a\\b", "bad\x00token", "bad\ntoken"):
+    A.write(_token_file, _token)
+    try:
+        A.do_reset(["subtoken"], regen=False)
+        check(False, "invalid saved token must stop reset")
+    except ValueError:
+        check(all(A.read(path) == text for path, text in _saved_configs.items())
+              and not any(sub["link"].startswith("http://") for sub in A.get_links()["subs"]), "invalid saved token stops reset before configuration writes")
+A.write(_token_file, _saved_token)
+
+# 使用真实订阅目录覆盖发布、正常轮换与写入失败后的目录恢复。
+_legacy_token = " legacy.%#token"
+_legacy_dir = A.subscription_path(_legacy_token)
+os.makedirs(_legacy_dir)
+A.write(_token_file, _legacy_token + "\n")
+_local_links = [sub["link"] for sub in A.get_links()["subs"] if sub["link"].startswith("http://")]
+check(A.read_subtoken() == _legacy_token and len(_local_links) == 3
+      and all("/%20legacy.%25%23token/" in link for link in _local_links),
+      "saved leading whitespace is preserved and subscription URL encodes one path segment")
+_original_write = A.write
+
+def fail_token_write(path, text, mode=None):
+    if path == _token_file:
+        raise OSError("temporary token write failure")
+    return _original_write(path, text, mode)
+
+with _patch.object(A, "write", side_effect=fail_token_write), _patch.object(A.secrets, "token_hex", return_value="retry-subtoken"):
+    try:
+        A.do_reset(["uuid", "subtoken"], regen=False)
+        check(False, "subscription token write failure must be reported")
+    except OSError:
+        check(os.path.isdir(_legacy_dir) and not os.path.lexists(os.path.join(A.WEB_DIR, "retry-subtoken"))
+              and A.read_subtoken() == _legacy_token
+              and all(A.read(path) == text for path, text in _saved_configs.items()),
+              "failed token persistence restores subscription directory and combined UUID configuration")
+with _patch.object(A, "svc_restart", return_value=(0, "")), _patch.object(A, "svc_active", return_value=True):
+    _rotated = A.do_reset(["subtoken"], regen=False)
+_new_token = A.read_subtoken()
+check(_rotated["changed"]["subtoken"] == _new_token and not os.path.lexists(_legacy_dir)
+      and os.path.isdir(A.subscription_path(_new_token)), "normal subscription reset rotates both saved token and directory")
+_saved_web = A.WEB_DIR
+_root_file = os.path.join(T, "web-root-file")
+A.write(_root_file, "keep")
+A.WEB_DIR = _root_file
+try:
+    A.subscription_path("token")
+    check(False, "regular file cannot serve as a subscription root")
+except ValueError:
+    check(A.read(_root_file) == "keep", "regular-file subscription root is rejected without changes")
+A.WEB_DIR = _saved_web
+_real_islink = A.os.path.islink
+for _unsafe in (os.path.abspath(A.WEB_DIR), A.subscription_path(_new_token)):
+    with _patch.object(A.os.path, "islink", side_effect=lambda path, unsafe=_unsafe: path == unsafe or _real_islink(path)):
+        try:
+            A.do_reset(["subtoken"], regen=False)
+            check(False, "symbolic subscription directory must stop reset")
+        except ValueError:
+            check(A.read_subtoken() == _new_token and not any(sub["link"].startswith("http://") for sub in A.get_links()["subs"]),
+                  "symbolic root or token directory is rejected by reset and link publication")
+A.write(_token_file, _saved_token)
+
+# ---------------- 超时回收直接子进程
+_real_popen = A.subprocess.Popen
+_started = []
+def recording_popen(*args, **kwargs):
+    child = _real_popen(*args, **kwargs)
+    _started.append(child)
+    return child
+with _patch.object(A.subprocess, "Popen", side_effect=recording_popen):
+    _rc, _out = A.run([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.1)
+check(_rc == 124 and _out == b"timeout" and _started[0].returncode is not None,
+      "timeout kills and reaps the direct child before returning")
+
 shutil.rmtree(T, ignore_errors=True)
 print("FAILS:", fails); sys.exit(1 if fails else 0)
