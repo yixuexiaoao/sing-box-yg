@@ -46,7 +46,7 @@ try:
 except ImportError:  # 极少数精简系统的 python3 不带 sqlite3，流量统计不可用
     sqlite3 = None
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 START_TS = time.time()  # 进程启动时间：重启后拒绝启动前签发的请求（内存中的 nonce 表已清空，防止重放）
 UPDATE_BASE = os.environ.get("SB_UPDATE_BASE", "https://raw.githubusercontent.com/yixuexiaoao/sing-box-yg/main")
 SB_SCRIPT = os.environ.get("SB_SCRIPT", "/usr/bin/sb")
@@ -1164,9 +1164,14 @@ def do_reset(items, regen=True):
     return res
 
 
-def _keep_backups(d, n):
+def _keep_backups(d, n, preserve=()):
     try:
-        paths = [entry.path for entry in os.scandir(d) if entry.is_dir(follow_symlinks=False)]
+        protected = {os.path.abspath(path) for path in preserve if path}
+        active = read(os.path.join(SB_DIR, ".upgrade-current")).strip()
+        if active:
+            protected.add(os.path.abspath(active))
+        paths = [entry.path for entry in os.scandir(d) if entry.is_dir(follow_symlinks=False)
+                 and os.path.abspath(entry.path) not in protected]
         for old in sorted(paths, key=os.path.getmtime)[:-n]:
             shutil.rmtree(old, ignore_errors=True)
     except OSError:
@@ -1572,8 +1577,9 @@ class TrafficCollector(threading.Thread):
         if self.collection["paused"]:
             for gap in self.collection["gaps"]:
                 if gap["end"] is None:
-                    if self.collection["last_commit"]:
-                        gap["start"] = min(gap["start"], self.collection["last_commit"])
+                    baseline = self.collection["last_commit"] or self.collection["history_since"]
+                    if baseline:
+                        gap["start"] = min(gap["start"], baseline)
                     gap.update(end=max(gap["start"], START_TS), precision="unknown")
             self.collection.update(paused=False, pause_since=None, persisted=False)
         elif self.collection["last_commit"] and self.collection["last_commit"] + 1 < START_TS:
@@ -1696,19 +1702,24 @@ class TrafficCollector(threading.Thread):
         if self.flush_paused:
             return
         cur = read_nic() if cur is None else cur
+        if not cur:
+            return  # 无接口数据时保留已有基线，不能把未观测到的数据记成零流量。
         hour = int((now or time.time()) // 3600 * 3600)
         with self.lock:
             if self.flush_paused:
                 return
             if self.nic_prev is not None:
                 rx = tx = 0
-                for k, (r, t) in cur.items():
-                    pr, pt = self.nic_prev.get(k, (r, t))
+                interfaces = self.nic_prev.keys() & cur.keys()
+                for k in interfaces:
+                    r, t = cur[k]
+                    pr, pt = self.nic_prev[k]
                     rx += r - pr if r >= pr else r  # 重启或计数器回绕后从头计
                     tx += t - pt if t >= pt else t
-                b = self.nic.setdefault(hour, [0, 0])
-                b[0] += rx
-                b[1] += tx
+                if interfaces:
+                    b = self.nic.setdefault(hour, [0, 0])
+                    b[0] += rx
+                    b[1] += tx
             self.nic_prev = cur
 
     def _add(self, hour, key, du, dd, conns):
@@ -1811,6 +1822,7 @@ class TrafficCollector(threading.Thread):
                     self.error = ""
                 else:
                     self.tot = None
+                    self.proxy_recovered()  # 停用后结束当前故障段，保留此前的未知差额历史。
                     time.sleep(10)
             except Exception:  # sing-box 重启或未就绪，响应仅提供固定状态文案。
                 self.proxy_failed()
@@ -2048,24 +2060,76 @@ def check_agent(data):
     return m.group(1)
 
 
-def restart_detached(bdir):
-    """在独立进程/单元中重启 sbagent，失败则恢复备份（当前进程会随服务重启被结束）。"""
-    me = os.path.abspath(__file__)
-    q = shlex.quote
-    if is_alpine():
-        restart, active = "rc-service sbagent restart", "rc-service sbagent status | grep -q started"
+def upgrade_current(bdir):
+    return read(os.path.join(SB_DIR, ".upgrade-current")).strip() == os.path.abspath(bdir)
+
+
+@serialized
+def restore_upgrade(bdir):
+    """只恢复仍拥有事务标记的升级，文件目标来自清单而非备份模块的 __file__。"""
+    if not upgrade_current(bdir):
+        return False
+    manifest = load_json(os.path.join(bdir, "upgrade.json"))
+    if not manifest or not isinstance(manifest.get("files"), list):
+        raise RuntimeError("升级备份清单缺失，请检查备份目录")
+    for item in manifest["files"]:
+        if item["existed"]:
+            atomic_copy(os.path.join(bdir, item["backup"]), item["path"])
+        elif os.path.lexists(item["path"]):
+            os.remove(item["path"])
+        staged = item.get("staged")
+        if staged and os.path.exists(staged):
+            os.remove(staged)
+    previous = manifest.get("previous")
+    if previous:
+        write(os.path.join(SB_DIR, ".upgrade-current"), previous, 0o600)
     else:
-        restart, active = "systemctl restart sbagent", "systemctl is-active --quiet sbagent"
-    # 启动即崩溃的版本会被 systemd 反复重启，单次检查可能恰好处于运行中：连续3次（6秒）都在运行才算成功
-    script = ("sleep 2; %s; sleep 4; ok=1; for i in 1 2 3; do sleep 2; %s || ok=0; done; "
-              "[ $ok = 1 ] || { cp -f %s %s; cp -f %s %s; %s; }" % (
-                  restart, active, q(os.path.join(bdir, "sbagent.py")), q(me), q(os.path.join(bdir, "sb")), q(SB_SCRIPT), restart))
-    if not is_alpine() and has("systemd-run"):
-        cmd = ["systemd-run", "--unit", "sbagent-upgrade-%d" % int(time.time()), "/bin/sh", "-c", script]
-        rc, out = runs(cmd)
-        if rc == 0:
+        os.remove(os.path.join(SB_DIR, ".upgrade-current"))
+    return True
+
+
+def upgrade_watchdog(bdir):
+    """独立看护持有文件锁检查归属，避免旧看护覆盖后续升级。"""
+    restart = ["rc-service", "sbagent", "restart"] if is_alpine() else ["systemctl", "restart", "sbagent"]
+    time.sleep(2)
+    with STATE_LOCK:
+        if not upgrade_current(bdir):
+            return False
+        manifest = load_json(os.path.join(bdir, "upgrade.json"), {})
+        if not manifest.get("published"):
+            if restore_upgrade(bdir):
+                runs(restart)
+            return False
+        rc, _ = runs(restart)
+    time.sleep(4)
+    healthy = rc == 0
+    for _ in range(3):
+        time.sleep(2)
+        if not svc_active("sbagent"):
+            healthy = False
+    with STATE_LOCK:
+        if not upgrade_current(bdir):
+            return False
+        if healthy:
+            os.remove(os.path.join(SB_DIR, ".upgrade-current"))
             return True
-    subprocess.Popen(["/bin/sh", "-c", script], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        if restore_upgrade(bdir):
+            runs(restart)
+    return False
+
+
+def restart_detached(bdir):
+    """用未替换的备份模块启动看护，使其在服务进程退出后仍能恢复文件。"""
+    code = "import os,runpy,sys; os.environ['SB_DIR']=sys.argv[3]; runpy.run_path(sys.argv[1])['upgrade_watchdog'](sys.argv[2])"
+    command = [sys.executable, "-c", code, os.path.join(bdir, "sbagent.py"), os.path.abspath(bdir), os.path.abspath(SB_DIR)]
+    if not is_alpine():
+        if not has("systemd-run"):
+            raise RuntimeError("缺少 systemd-run，无法启动独立升级看护")
+        rc, _ = runs(["systemd-run", "--unit", "sbagent-" + os.path.basename(bdir)] + command)
+        if rc != 0:
+            raise RuntimeError("独立升级看护启动失败")
+        return True
+    subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
     return True
 
@@ -2082,26 +2146,54 @@ def do_upgrade(p=None):
         new_agent = check_agent(ag_src)
         new_script = first_version(ver_txt)
         old = {"script": script_version(), "agent": VERSION}
-        bdir = os.path.join(SB_DIR, "backup", "upgrade-" + time.strftime("%Y%m%d-%H%M%S"))
-        os.makedirs(bdir, exist_ok=True)
         me = os.path.abspath(__file__)
-        shutil.copy2(me, os.path.join(bdir, "sbagent.py"))
-        if os.path.exists(SB_SCRIPT):
-            shutil.copy2(SB_SCRIPT, os.path.join(bdir, "sb"))
-        else:
-            with open(os.path.join(bdir, "sb"), "wb") as f:
-                f.write(sb_src)
-        _keep_backups(os.path.join(SB_DIR, "backup"), 10)
-        for path, data, mode in ((SB_SCRIPT, sb_src, 0o755), (me, ag_src, 0o644)):
-            tmp = path + ".new"
-            with open(tmp, "wb") as f:
-                f.write(data)
-            os.chmod(tmp, mode)
-            os.replace(tmp, path)
-        write(os.path.join(SB_DIR, "v"), new_script + "\n")
-        restarting = svc_active("sbagent")
-        if restarting:
-            restart_detached(bdir)
+        if not os.path.isfile(me):
+            raise RuntimeError("当前 agent 文件缺失，无法创建可靠的升级备份")
+        backup_root = os.path.abspath(os.path.join(SB_DIR, "backup"))
+        os.makedirs(backup_root, exist_ok=True)
+        bdir = tempfile.mkdtemp(prefix="upgrade-" + time.strftime("%Y%m%d-%H%M%S") + "-", dir=backup_root)
+        files = ((os.path.abspath(SB_SCRIPT), sb_src, 0o755, "sb"), (me, ag_src, 0o644, "sbagent.py"),
+                 (os.path.abspath(os.path.join(SB_DIR, "v")), (new_script + "\n").encode(), 0o600, "v"))
+        manifest = {"published": False, "files": [], "previous": read(os.path.join(SB_DIR, ".upgrade-current")).strip()}
+        staged = []
+        marked = False
+        try:
+            for path, data, mode, name in files:
+                existed = os.path.lexists(path)
+                if existed:
+                    shutil.copy2(path, os.path.join(bdir, name))
+                item = {"path": path, "backup": name, "existed": existed}
+                manifest["files"].append(item)
+                fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".upgrade-", dir=os.path.dirname(path) or ".")
+                item["staged"] = tmp
+                staged.append((tmp, path))
+                with os.fdopen(fd, "wb") as target:
+                    target.write(data)
+                os.chmod(tmp, mode)
+            write(os.path.join(bdir, "upgrade.json"), json.dumps(manifest), 0o600)
+            write(os.path.join(SB_DIR, ".upgrade-current"), os.path.abspath(bdir), 0o600)
+            marked = True
+            restarting = svc_active("sbagent")
+            if restarting:
+                restart_detached(bdir)  # 先启动看护，再发布；看护等待当前文件锁释放。
+            for tmp, path in staged:
+                os.replace(tmp, path)
+            manifest["published"] = True
+            write(os.path.join(bdir, "upgrade.json"), json.dumps(manifest), 0o600)
+            if not restarting:
+                os.remove(os.path.join(SB_DIR, ".upgrade-current"))
+        except Exception:
+            if marked or upgrade_current(bdir):
+                marked = True
+                restore_upgrade(bdir)
+            raise
+        finally:
+            for tmp, _ in staged:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            if not marked:
+                shutil.rmtree(bdir, ignore_errors=True)
+            _keep_backups(backup_root, 10, preserve=(bdir, manifest["previous"]))
         return {"from": old, "to": {"script": new_script, "agent": new_agent}, "restarting": restarting, "backup": bdir}
     finally:
         UPGRADE_LOCK.release()

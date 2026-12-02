@@ -148,6 +148,28 @@ C2.flush()
 q = A.query_traffic({"start": H, "end": H + 7200})
 check(q["nic"]["rx"] == 700 and q["nic"]["tx"] == 450, "nic totals returned by query")
 check(isinstance(q["tzoff"], int) and q["tzoff"] == A.utc_offset() and -14 * 3600 <= q["tzoff"] <= 14 * 3600, "server UTC offset returned for day/hour keys")
+_nic_db, _nic_ready = A.TRAFFIC_DB, A._DB_READY
+A.TRAFFIC_DB = os.path.join(SB, "nic-coverage.db")
+_nic_missing = A.TrafficCollector()
+_nic_missing.sample_nic({}, H + 10)
+_nic_missing.sample_nic({}, H + 70)
+_nic_missing.flush()
+_nic_absent = A.query_traffic({"start": H, "end": H + 7200, "timeline": True})
+check(_nic_missing.nic_prev is None and _nic_absent["nic"]["sampled"] == 0 and not _nic_absent["buckets"],
+      "missing interface snapshots never create recorded-zero NIC samples")
+_nic_missing.sample_nic({"eth0": (100, 200)}, H + 100)
+_nic_missing.sample_nic({}, H + 160)
+_nic_missing.sample_nic({"eth0": (130, 240)}, H + 220)
+check(_nic_missing.nic[H] == [30, 40], "temporary interface read failure retains the last measured cumulative baseline")
+_nic_missing.sample_nic({"eth1": (500, 600)}, H + 3610)
+check(H + 3600 not in _nic_missing.nic, "new interface establishes its own baseline without inventing a zero sample")
+_nic_missing.sample_nic({"eth1": (500, 600)}, H + 3670)
+_nic_missing.flush()
+_nic_zero = A.query_traffic({"start": H + 3600, "end": H + 7200, "timeline": True})
+check(_nic_zero["nic"]["sampled"] == 1 and _nic_zero["nic"]["rx"] == 0 and _nic_zero["nic"]["tx"] == 0
+      and _nic_zero["buckets"][0]["rx"] == 0,
+      "two actual interface snapshots with unchanged counters retain genuine zero-traffic coverage")
+A.TRAFFIC_DB, A._DB_READY = _nic_db, _nic_ready
 r = A.purge_traffic({"start": H, "end": H + 3600})
 check(r["removed"] == 3 and A.query_traffic({"start": H, "end": H + 7200})["total"]["up"] == 10, "purge by time range")
 rev1 = A.params_rev()
@@ -622,6 +644,183 @@ check(r["to"] == {"script": "v99.1", "agent": "9.9.9"} and open(A.SB_SCRIPT, "rb
 check(open(os.path.join(r["backup"], "sbagent.py"), "rb").read() == before_agent
       and open(os.path.join(r["backup"], "sb"), "rb").read() == b"#!/bin/bash\n# old\n", "previous files backed up")
 check(not r["restarting"], "no restart when not running as a service")
+check(not os.path.exists(os.path.join(SB, ".upgrade-current")), "successful offline upgrade leaves no pending watchdog transaction")
+# 三文件发布与独立重启看护都必须恢复同一组备份，包括原本不存在的文件。
+_upgrade_paths = (A.SB_SCRIPT, AGENT, os.path.join(SB, "v"))
+
+def upgrade_snapshot():
+    return {path: (open(path, "rb").read(), os.stat(path).st_mode & 0o777) if os.path.exists(path) else None
+            for path in _upgrade_paths}
+
+def restore_upgrade_snapshot(snapshot):
+    for path, value in snapshot.items():
+        if value is None:
+            if os.path.exists(path):
+                os.remove(path)
+        else:
+            with open(path, "wb") as output:
+                output.write(value[0])
+            os.chmod(path, value[1])
+
+_upgrade_original = upgrade_snapshot()
+_second_agent = new_agent.replace(b'VERSION = "9.9.9"', b'VERSION = "9.9.10"')
+files.update({"/sb.sh": good_sb + b"# second release\n", "/sbagent.py": _second_agent,
+              "/version": "v99.2更新内容：\nnext".encode()})
+_original_chmod = A.os.chmod
+_initial_owner = A.read(os.path.join(SB, ".upgrade-current"))
+def fail_agent_staging(path, mode, **kwargs):
+    if os.path.basename(path).startswith(".sbagent.py.upgrade-"):
+        raise OSError("staging failed")
+    return _original_chmod(path, mode, **kwargs)
+with patch.object(A.os, "chmod", side_effect=fail_agent_staging):
+    try:
+        A.do_upgrade()
+        check(False, "staging failure must abort upgrade")
+    except OSError:
+        check(upgrade_snapshot() == _upgrade_original and A.read(os.path.join(SB, ".upgrade-current")) == _initial_owner
+              and not any(name.startswith("." + os.path.basename(path) + ".upgrade-")
+                          for path in _upgrade_paths for name in os.listdir(os.path.dirname(path))),
+              "all candidates stage before publication and staging failure preserves the previous transaction owner")
+_backup_names = set(os.listdir(os.path.join(SB, "backup")))
+with patch.object(A.os, "chmod", side_effect=fail_agent_staging), patch.object(A, "check_script"):
+    for _ in range(12):
+        try:
+            A.do_upgrade()
+        except OSError:
+            pass
+check(set(os.listdir(os.path.join(SB, "backup"))) == _backup_names and upgrade_snapshot() == _upgrade_original,
+      "repeated staging failures remove their unused backups without accumulating release directories")
+with patch.object(A, "__file__", os.path.join(T, "missing-agent.py")):
+    try:
+        A.do_upgrade()
+        check(False, "missing current agent prevents creation of a reliable watchdog")
+    except RuntimeError:
+        check(upgrade_snapshot() == _upgrade_original and not os.path.exists(A.__file__),
+              "missing current agent aborts before changing installed files or inventing an original agent backup")
+_original_replace = A.os.replace
+for _failed_path in _upgrade_paths:
+    _injected = [False]
+    def fail_one_publication(source, destination):
+        if destination == _failed_path and not _injected[0]:
+            _injected[0] = True
+            raise OSError("publication failed")
+        return _original_replace(source, destination)
+    with patch.object(A.os, "replace", side_effect=fail_one_publication):
+        try:
+            A.do_upgrade()
+            check(False, "publication failure must abort upgrade")
+        except OSError:
+            check(_injected[0] and upgrade_snapshot() == _upgrade_original,
+                  "publication failure restores script, agent, version and modes: " + os.path.basename(_failed_path))
+_original_write = A.write
+def fail_published_manifest(path, text, mode=None):
+    if os.path.basename(path) == "upgrade.json" and json.loads(text).get("published"):
+        raise OSError("commit marker failed")
+    return _original_write(path, text, mode)
+with patch.object(A, "write", side_effect=fail_published_manifest):
+    try:
+        A.do_upgrade()
+        check(False, "commit manifest failure must abort upgrade")
+    except OSError:
+        check(upgrade_snapshot() == _upgrade_original, "commit marker failure rolls back all three published files")
+with patch.object(A, "svc_active", return_value=True), patch.object(A, "restart_detached", side_effect=RuntimeError("watchdog unavailable")):
+    try:
+        A.do_upgrade()
+        check(False, "watchdog scheduling failure must abort upgrade")
+    except RuntimeError:
+        check(upgrade_snapshot() == _upgrade_original, "watchdog scheduling failure leaves the entire old release intact")
+os.remove(A.SB_SCRIPT)
+os.remove(os.path.join(SB, "v"))
+_missing_original = upgrade_snapshot()
+with patch.object(A, "svc_active", return_value=True), patch.object(A, "restart_detached", return_value=True):
+    _first_install = A.do_upgrade()
+with patch.object(A.time, "sleep"), patch.object(A, "runs", return_value=(1, "restart failed")), \
+        patch.object(A, "svc_active", return_value=False):
+    check(not A.upgrade_watchdog(_first_install["backup"]) and upgrade_snapshot() == _missing_original,
+          "restart failure restores old agent and the original absence of script and version")
+restore_upgrade_snapshot(_upgrade_original)
+with patch.object(A, "svc_active", return_value=True), patch.object(A, "restart_detached", return_value=True):
+    _helper_upgrade = A.do_upgrade()
+import runpy
+_backup_module = runpy.run_path(os.path.join(_helper_upgrade["backup"], "sbagent.py"))
+check(_backup_module["restore_upgrade"](_helper_upgrade["backup"]) and upgrade_snapshot() == _upgrade_original,
+      "backup module rollback targets installed files rather than its own backup __file__")
+with patch.object(A, "svc_active", return_value=True), patch.object(A, "restart_detached", return_value=True):
+    _incomplete_upgrade = A.do_upgrade()
+_incomplete_manifest = A.load_json(os.path.join(_incomplete_upgrade["backup"], "upgrade.json"))
+_incomplete_manifest["published"] = False
+_leftover_stage = _incomplete_manifest["files"][0]["staged"]
+open(_leftover_stage, "wb").write(b"unpublished candidate")
+A.write(os.path.join(_incomplete_upgrade["backup"], "upgrade.json"), json.dumps(_incomplete_manifest))
+open(A.SB_SCRIPT, "wb").write(b"partly published release")
+with patch.object(A.time, "sleep"), patch.object(A, "runs", return_value=(0, "")) as _recovery_restart:
+    check(not A.upgrade_watchdog(_incomplete_upgrade["backup"]) and upgrade_snapshot() == _upgrade_original
+          and _recovery_restart.call_count == 1 and not os.path.exists(_leftover_stage),
+          "watchdog recovers an interrupted publication and removes only its own unconsumed staged files")
+with patch.object(A, "is_alpine", return_value=False), patch.object(A, "has", return_value=True), \
+        patch.object(A, "runs", return_value=(0, "")) as _systemd_run:
+    A.restart_detached(_helper_upgrade["backup"])
+    _command = _systemd_run.call_args[0][0]
+    check(_command[0] == "systemd-run" and A.sys.executable in _command
+          and _command[-3:] == [os.path.join(_helper_upgrade["backup"], "sbagent.py"), _helper_upgrade["backup"], os.path.abspath(SB)],
+          "systemd watchdog runs an independent backup module with the original state directory")
+with patch.object(A, "is_alpine", return_value=False), patch.object(A, "has", return_value=True), \
+        patch.object(A, "runs", return_value=(1, "unit creation failed")), patch.object(A.subprocess, "Popen") as _unsafe_child:
+    try:
+        A.restart_detached(_helper_upgrade["backup"])
+        check(False, "systemd unit failure must be reported")
+    except RuntimeError:
+        check(not _unsafe_child.called, "failed systemd watchdog does not rely on a child inside the terminating service group")
+with patch.object(A, "svc_active", return_value=True), patch.object(A, "restart_detached", return_value=True):
+    _older_upgrade = A.do_upgrade()
+    _later_upgrade = []
+    def publish_later_release(seconds):
+        if seconds == 4 and not _later_upgrade:
+            files.update({"/sb.sh": good_sb + b"# later release\n", "/sbagent.py": new_agent.replace(b'VERSION = "9.9.9"', b'VERSION = "9.9.11"'),
+                          "/version": "v99.3更新内容：\nlater".encode()})
+            _later_upgrade.append(A.do_upgrade())
+    with patch.object(A.time, "sleep", side_effect=publish_later_release), \
+            patch.object(A, "runs", side_effect=lambda cmd, **kw: (0, "") if cmd[0] == "bash" else (1, "restart failed")):
+        check(not A.upgrade_watchdog(_older_upgrade["backup"]) and A.script_version() == "v99.3"
+              and b'VERSION = "9.9.11"' in open(AGENT, "rb").read()
+              and not A.restore_upgrade(_older_upgrade["backup"]),
+              "failed older watchdog cannot roll back or delete a later release published during health checks")
+    _later_snapshot = upgrade_snapshot()
+    with patch.object(A.time, "sleep"), patch.object(A, "runs") as _stale_restart:
+        check(not A.upgrade_watchdog(_older_upgrade["backup"]) and not _stale_restart.called
+              and upgrade_snapshot() == _later_snapshot,
+              "stale watchdog exits before restarting any service owned by the later upgrade")
+    A.restore_upgrade(_later_upgrade[0]["backup"])
+    check(A.upgrade_current(_older_upgrade["backup"]), "rolling back a failed later transaction restores the previous watchdog owner")
+    A.restore_upgrade(_older_upgrade["backup"])
+restore_upgrade_snapshot(_upgrade_original)
+with patch.object(A, "svc_active", return_value=True), patch.object(A, "restart_detached", return_value=True):
+    _waiting_upgrade = A.do_upgrade()
+    _waiting_snapshot = upgrade_snapshot()
+    _failed_once = [False]
+    def fail_later_version(source, destination):
+        if destination == os.path.join(SB, "v") and not _failed_once[0]:
+            _failed_once[0] = True
+            raise OSError("later version publication failed")
+        return _original_replace(source, destination)
+    with patch.object(A.os, "replace", side_effect=fail_later_version):
+        try:
+            A.do_upgrade()
+        except OSError:
+            pass
+    check(_failed_once[0] and A.upgrade_current(_waiting_upgrade["backup"]) and upgrade_snapshot() == _waiting_snapshot,
+          "later publication failure retains the waiting older watchdog and its matching installed release")
+    os.utime(_waiting_upgrade["backup"], (1, 1))
+    for _ in range(12):
+        tempfile.mkdtemp(prefix="pruning-fixture-", dir=os.path.join(SB, "backup"))
+    A._keep_backups(os.path.join(SB, "backup"), 10)
+    check(os.path.isdir(_waiting_upgrade["backup"]) and len(os.listdir(os.path.join(SB, "backup"))) <= 11,
+          "backup pruning retains an active watchdog even when its directory is older than retained history")
+    with patch.object(A.time, "sleep"), patch.object(A, "runs", return_value=(0, "")):
+        check(A.upgrade_watchdog(_waiting_upgrade["backup"]) and not os.path.exists(os.path.join(SB, ".upgrade-current")),
+              "healthy waiting watchdog finishes after a newer failed upgrade and clears its own transaction marker")
+restore_upgrade_snapshot(_upgrade_original)
+files.update({"/sb.sh": good_sb, "/sbagent.py": new_agent, "/version": ver})
 check(A.ACTIONS["upgrade"][0] == "upgrade" and "upgrade" not in A.PERMS, "upgrade needs its own permission, not granted by default")
 check({a for a in A.ACTIONS if A.ACTIONS[a][0] == "upgrade"} == {"upgrade", "coreupgrade"}, "only script/core upgrade (the actions that run new code) need the upgrade permission")
 check(A.parse_perms("read,links,manage,upgrade") == ["read", "links", "manage", "upgrade"], "upgrade permission can be granted locally")
@@ -1002,6 +1201,12 @@ _paused_state = A.load_collection_state()
 check(_paused_state["paused"] and _paused_state["pause_since"] > 0
       and _paused_state["gaps"][-1]["precision"] == "pending" and _paused_state["last_commit"] is None,
       "first failed commit persists a bounded open pause interval")
+with _patch.object(A, "START_TS", _paused_state["pause_since"] + 10):
+    _first_batch_restart = A.TrafficCollector()
+check(_first_batch_restart.collection["gaps"][-1]["start"] == _paused_state["history_since"]
+      and _first_batch_restart.collection["gaps"][-1]["end"] == _paused_state["pause_since"] + 10
+      and _first_batch_restart.collection["gaps"][-1]["precision"] == "unknown",
+      "restart before the first successful commit includes all earlier uncommitted sampling in the unknown interval")
 _retry.sample({"uploadTotal": 9999, "downloadTotal": 9999,
                "connections": [conn(99, "2.2.2.2", "new-host.example", 9999, 9999)]}, H + 7200)
 _retry.sample_nic({"eth0": (9999, 9999)}, H + 7200)
@@ -1141,6 +1346,20 @@ with _patch.object(A, "traffic_conf", return_value={}), _patch.object(A, "traffi
         pass
 check(_wired.source_failed_since is None and _wired.collection["gaps"][-1]["end"] is not None,
       "collector run loop closes the proxy gap after the source recovers")
+_wired.proxy_failed()
+_wired.nic_prev = {"eth0": (100, 200)}
+with _patch.object(A, "traffic_conf", return_value={}), _patch.object(A, "traffic_enabled", return_value=False), \
+        _patch.object(_wired, "sample_nic"), _patch.object(A.time, "sleep", side_effect=[None, StopIteration]), \
+        _patch.object(_wired, "fetch") as _disabled_fetch:
+    try:
+        _wired.run()
+    except StopIteration:
+        pass
+check(_wired.source_failed_since is None and _wired.collection["proxy_unavailable_since"] is None
+      and _wired.collection["gaps"][-1]["end"] is not None
+      and _wired.collection["gaps"][-1]["precision"] == "unknown" and not _disabled_fetch.called
+      and _wired.nic_prev == {"eth0": (100, 200)},
+      "disabling proxy collection closes the stale source outage while preserving its history and NIC baseline")
 A.TRAFFIC_DB, A._DB_READY = _saved_db, _saved_ready
 
 # ---------------- Top-N 高基数与并列稳定顺序

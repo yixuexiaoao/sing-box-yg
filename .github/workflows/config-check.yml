@@ -170,12 +170,17 @@ jobs:
           got=$(sudo cat /etc/s-box/v)
           if [[ "$st" != active || "$got" != "$want" ]]; then echo "::error title=upgrade::state=$st version=$got want=$want"; sudo journalctl -u sbagent -n 20 --no-pager; exit 1; fi
           # 2) 坏版本：能通过语法校验但启动即退出，应自动回滚
+          before=$(sudo sha256sum /etc/s-box/sbagent.py /usr/bin/sb /etc/s-box/v)
+          printf 'v99.12.31更新内容：\n' > /tmp/up/version
+          printf '\n# rollback fixture\n' >> /tmp/up/sb.sh
           python3 -c 'import sys; s = open("sbagent.py").read(); open("/tmp/up/sbagent.py", "w").write(s.replace("def serve():", "def serve():\n    raise SystemExit(\"boom\")", 1))'
           grep -q 'SystemExit("boom")' /tmp/up/sbagent.py
           sudo SB_UPDATE_BASE=http://127.0.0.1:18765 python3 /etc/s-box/sbagent.py upgrade
           sleep 30
           st=$(systemctl is-active sbagent || true); echo "after bad upgrade: $st"
           if [[ "$st" != active ]] || sudo grep -q 'SystemExit("boom")' /etc/s-box/sbagent.py; then echo "::error title=rollback::sbagent not restored (state=$st)"; sudo journalctl -u sbagent -n 30 --no-pager; exit 1; fi
+          after=$(sudo sha256sum /etc/s-box/sbagent.py /usr/bin/sb /etc/s-box/v)
+          [[ "$before" == "$after" ]] || { echo "::error title=rollback::agent, script or version marker not restored"; exit 1; }
           echo "rollback ok"
 
   agent:
