@@ -46,7 +46,7 @@ try:
 except ImportError:  # 极少数精简系统的 python3 不带 sqlite3，流量统计不可用
     sqlite3 = None
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 START_TS = time.time()  # 进程启动时间：重启后拒绝启动前签发的请求（内存中的 nonce 表已清空，防止重放）
 UPDATE_BASE = os.environ.get("SB_UPDATE_BASE", "https://raw.githubusercontent.com/yixuexiaoao/sing-box-yg/main")
 SB_SCRIPT = os.environ.get("SB_SCRIPT", "/usr/bin/sb")
@@ -2204,6 +2204,12 @@ def do_upgrade(p=None):
 # 新内核需能运行并报告相同版本、并通过本机配置的 sing-box check，才会替换；替换前备份内核与 sb.json，
 # 重启后 sing-box 不能稳定运行则恢复旧内核与配置。
 CORE_RELEASE = os.environ.get("SB_CORE_RELEASE", "https://github.com/SagerNet/sing-box/releases/download")
+CORE_MIN_VERSION = "1.15.0-alpha.17"
+CORE_MIN_DIGESTS = {
+    "amd64": "dfe082f0966eb185aa96c6a1ad4810a16d58483597c1bc80f181d47a6b019061",
+    "arm64": "974c5535153c4d590ab093189a00a6928459cd48f1c1bebaee774f93885af883",
+    "armv7": "f1cec3338088e4fa2275bbc64a5d1aa4e454bbb36ad5db1608bdd9a79a60b6f3",
+}
 CORE_VERSION_RE = re.compile(r"^\d{1,3}\.\d{1,3}\.\d{1,3}(-(alpha|beta|rc)\.\d{1,3})?$")
 CORE_LOCK = threading.Lock()
 
@@ -2225,26 +2231,40 @@ def ver_key(v):
 def core_version_allowed(v):
     if not isinstance(v, str) or not CORE_VERSION_RE.fullmatch(v):
         return False
-    # GHSA-r5hm-mp3j-285g: 1.4.5 final and 1.5.0-rc.5 contain the SOCKS authentication fix.
-    key = ver_key(v)
-    if key[:3] == [1, 5, 0]:
-        return key >= ver_key("1.5.0-rc.5")
-    return key >= ver_key("1.4.5")
+    return ver_key(v) >= ver_key(CORE_MIN_VERSION)
 
 
 def core_versions():
-    """最新正式版与测试版（jsDelivr 优先，避免 GitHub API 频率限制）。"""
+    """优先提供符合安全要求的正式版，版本服务失败时仍提供固定修补版本。"""
     vers = []
     try:
         vers = json.loads(http_get("https://data.jsdelivr.com/v1/package/gh/SagerNet/sing-box", 2 * 1024 * 1024)).get("versions", [])
     except Exception:
         pass
-    if not vers:
-        rels = json.loads(http_get("https://api.github.com/repos/SagerNet/sing-box/releases?per_page=30", 4 * 1024 * 1024))
-        vers = [r.get("tag_name", "").lstrip("v") for r in rels]
+    if not isinstance(vers, list) or not vers:
+        try:
+            rels = json.loads(http_get("https://api.github.com/repos/SagerNet/sing-box/releases?per_page=30", 4 * 1024 * 1024))
+            vers = [r.get("tag_name", "").lstrip("v") for r in rels]
+        except (OSError, ValueError, TypeError, AttributeError):
+            vers = []
     vers = sorted({v for v in vers if core_version_allowed(v)}, key=ver_key, reverse=True)
     stable = [v for v in vers if "-" not in v]
-    return {"latest": stable[0] if stable else "", "prerelease": vers[0] if vers and "-" in vers[0] else ""}
+    prerelease = next((v for v in vers if "-" in v), CORE_MIN_VERSION)
+    return {"latest": stable[0] if stable else CORE_MIN_VERSION, "prerelease": prerelease}
+
+
+def core_digest(version, cpu, asset):
+    if version == CORE_MIN_VERSION:
+        return CORE_MIN_DIGESTS[cpu]
+    url = "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v" + version
+    release = json.loads(http_get(url, 4 * 1024 * 1024))
+    if isinstance(release, dict) and release.get("immutable") is True and release.get("tag_name") == "v" + version:
+        for item in release.get("assets", []):
+            if item.get("name") == asset and item.get("state") == "uploaded":
+                digest = item.get("digest")
+                if isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                    return digest[7:]
+    raise RuntimeError("无法取得 Sing-box %s 官方发布的 SHA-256" % version)
 
 
 def _core_installed():
@@ -2279,7 +2299,7 @@ def do_core_upgrade(p=None):
     if not CORE_VERSION_RE.fullmatch(want):
         raise ValueError("内核版本格式错误：%s（例：1.12.10 或 1.13.0-rc.1）" % want)
     if not core_version_allowed(want):
-        raise ValueError("内核版本低于安全版本（CVE-2023-43644）：%s" % want)
+        raise ValueError("内核版本低于安全版本 %s：%s" % (CORE_MIN_VERSION, want))
     cpu = core_arch()
     if not cpu:
         raise RuntimeError("不支持的 CPU 架构，无法自动升级内核")
@@ -2290,7 +2310,11 @@ def do_core_upgrade(p=None):
         if old == want and not p.get("force"):
             return {"from": old, "to": want, "changed": False, "active": svc_active("sing-box")}
         name = "sing-box-%s-linux-%s" % (want, cpu)
-        data = http_get("%s/v%s/%s.tar.gz" % (CORE_RELEASE, want, name), 80 * 1024 * 1024)
+        asset = name + ".tar.gz"
+        digest = core_digest(want, cpu, asset)
+        data = http_get("%s/v%s/%s" % (CORE_RELEASE, want, asset), 80 * 1024 * 1024)
+        if not hmac.compare_digest(hashlib.sha256(data).hexdigest(), digest):
+            raise RuntimeError("Sing-box %s 内核压缩包 SHA-256 不符" % want)
         import tarfile
         import io as _io
         with tarfile.open(fileobj=_io.BytesIO(data), mode="r:gz") as tf:
@@ -2325,13 +2349,6 @@ def do_core_upgrade(p=None):
             if cfg != active_cfg:
                 atomic_copy(cfg, active_cfg)
                 config_changed = True
-            if want.startswith("1.10.") and not os.path.exists("/root/geosite.db"):
-                # 1.10 内核的 geosite 分流需要规则库（与 sb.sh 一致）
-                for f in ("geoip.db", "geosite.db"):
-                    try:
-                        write_bytes("/root/" + f, http_get("https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/" + f, 64 * 1024 * 1024))
-                    except Exception:
-                        pass
             rc, msg = svc_restart("sing-box")
             if rc != 0:
                 raise RuntimeError("重启失败：" + msg[:200])

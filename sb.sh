@@ -391,16 +391,10 @@ sbcorevalid(){
 [[ $1 =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(-(alpha|beta|rc)\.([0-9]{1,3}))?$ ]] || return 1
 local major=$((10#${BASH_REMATCH[1]})) minor=$((10#${BASH_REMATCH[2]})) patch=$((10#${BASH_REMATCH[3]}))
 local stage=${BASH_REMATCH[5]} serial=${BASH_REMATCH[6]:-0}
-# GHSA-r5hm-mp3j-285g：1.4.5 正式版及 1.5.0-rc.5 起修复 SOCKS 入站身份验证。
-((major > 1)) && return 0
-((major == 1)) || return 1
-if ((minor == 4)); then
-    ((patch > 5)) || { ((patch == 5)) && [[ -z $stage ]]; }
-elif ((minor == 5 && patch == 0)) && [[ -n $stage ]]; then
-    [[ $stage == rc ]] && ((10#$serial >= 5))
-else
-    ((minor >= 5))
-fi
+# 1.15.0-alpha.17 的依赖已修补 CVE-2026-78663、CVE-2026-116591 和 CVE-2026-34986。
+((major > 1 || (major == 1 && (minor > 15 || (minor == 15 && patch > 0))))) && return 0
+((major == 1 && minor == 15)) || return 1
+[[ $stage != alpha ]] || ((10#$serial >= 17))
 }
 # 最新正式版（$1=pre 为测试版）：优先用主菜单已查询到的结果，其次 GitHub 跳转地址，最后 jsDelivr
 sbcorelatest(){
@@ -413,17 +407,40 @@ v=$latcore
 sbcorevalid "$v" || v=$(curl -fsSLI -o /dev/null -w '%{url_effective}' --max-time 10 https://github.com/SagerNet/sing-box/releases/latest 2>/dev/null | sed -n 's#.*/tag/v##p')
 sbcorevalid "$v" || { lapre; v=$latcore; }
 fi
-sbcorevalid "$v" && echo "$v"
+sbcorevalid "$v" || v=1.15.0-alpha.17
+printf '%s\n' "$v"
+}
+
+# 固定版本的摘要来自 SagerNet 发布资产。其他版本只接受官方不可变发布中的摘要。
+sbcorehash(){
+local ver=$1 arch=$2 asset="sing-box-$1-linux-$2.tar.gz"
+if [[ $ver == 1.15.0-alpha.17 ]]; then
+    case $arch in
+        amd64) echo dfe082f0966eb185aa96c6a1ad4810a16d58483597c1bc80f181d47a6b019061; return;;
+        arm64) echo 974c5535153c4d590ab093189a00a6928459cd48f1c1bebaee774f93885af883; return;;
+        armv7) echo f1cec3338088e4fa2275bbc64a5d1aa4e454bbb36ad5db1608bdd9a79a60b6f3; return;;
+    esac
+fi
+curl -fsSL --retry 2 --max-time 20 "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v$ver" |
+    jq -er --arg tag "v$ver" --arg name "$asset" '
+      select(.immutable == true and .tag_name == $tag) | .assets[]
+      | select(.name == $name and .state == "uploaded") | .digest
+      | select(type == "string" and test("^sha256:[0-9a-f]{64}$")) | ltrimstr("sha256:")'
 }
 # 下载并校验内核：sbcorefetch 版本 → 解压后的可执行文件路径（临时目录中）；失败返回非0并说明原因
 sbcorefetch(){
-local ver=$1 name d
+local ver=$1 name d digest
 : "${SBCORE_DIR:=/etc/s-box}" "${SBCORE_URL:=https://github.com/SagerNet/sing-box/releases/download}"
-sbcorevalid "$ver" || { red "内核版本号格式错误或低于安全版本：$ver（CVE-2023-43644）" >&2; return 1; }
+sbcorevalid "$ver" || { red "内核版本号格式错误或低于安全版本 1.15.0-alpha.17：$ver" >&2; return 1; }
+digest=$(sbcorehash "$ver" "$cpu") && [[ $digest =~ ^[0-9a-f]{64}$ ]] ||
+    { red "无法取得 Sing-box $ver 官方发布的 SHA-256" >&2; return 1; }
 name="sing-box-$ver-linux-$cpu"
 d=$(mktemp -d "$SBCORE_DIR/.core.XXXXXX" 2>/dev/null) || { red "无法创建临时目录" >&2; return 1; }
 if ! curl -fL --retry 2 --connect-timeout 15 ${SBCORE_QUIET:--#} -o "$d/core.tar.gz" "$SBCORE_URL/v$ver/$name.tar.gz"; then
 rm -rf "$d"; red "下载 Sing-box $ver 内核失败：版本不存在，或VPS无法访问Github" >&2; return 1
+fi
+if ! printf '%s  %s\n' "$digest" "$d/core.tar.gz" | sha256sum -c - >/dev/null 2>&1; then
+rm -rf "$d"; red "Sing-box $ver 内核压缩包 SHA-256 不符" >&2; return 1
 fi
 if ! tar xzf "$d/core.tar.gz" -C "$d" "$name/sing-box" 2>/dev/null || [[ ! -s $d/$name/sing-box ]]; then
 rm -rf "$d"; red "下载的 Sing-box 内核压缩包不完整或已损坏" >&2; return 1
@@ -449,17 +466,8 @@ return $rc
 
 # 安装第一步：选择内核版本并在后台开始下载（下载期间继续设置证书、端口等），sbcorewait 等待完成
 inssb(){
-red "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
-green "使用哪个内核版本？"
-yellow "1：使用目前最新正式版内核 (回车默认)"
-yellow "2：使用之前1.10.7正式版内核 (支持geosite分流、IP优选级切换，无Anytls协议)"
-readp "请选择【1-2】：" menu
-if [ -z "$menu" ] || [ "$menu" = "1" ] ; then
 sbcore=$(sbcorelatest)
-[[ -n $sbcore ]] || { red "获取 Sing-box 最新版本号失败，请检测VPS的网络是否可以访问Github，再运行安装一次"; exit 1; }
-else
-sbcore='1.10.7'
-fi
+[[ $sbcore == *-* ]] && yellow "正式版尚未达到安全版本要求，将安装已核对的测试版 $sbcore"
 # 端口设置需要知道内核系列（1.10 没有 Anytls），由版本号即可确定，不必等下载完成
 sbnh=$(echo "$sbcore" | cut -d '.' -f 1,2)
 : "${SBCORE_DIR:=/etc/s-box}" "${SBCORE_URL:=https://github.com/SagerNet/sing-box/releases/download}"
@@ -549,14 +557,13 @@ fi
 else
 green "是否申请一个Acme域名IP证书？"
 yellow "1：否！继续使用自签的证书 (回车默认)"
-yellow "2：是！使用Acme-yg脚本申请Acme证书 (支持80端口域名IP证书模式与Dns API域名模式)"
+yellow "2：使用已安装的 ACME 证书"
 readp "请选择【1-2】：" menu
 if [ -z "$menu" ] || [ "$menu" = "1" ] ; then
 zqzs
 else
-bash <(curl -Ls https://raw.githubusercontent.com/yonggekkk/acme-yg/main/acme.sh)
 if [[ ! -s /root/ygkkkca/cert.crt || ! -s /root/ygkkkca/private.key ]]; then
-red "Acme证书申请失败，继续使用自签证书" 
+red "未找到已安装的 ACME 证书，继续使用自签证书"
 zqzs
 else
 ymzs
@@ -2804,17 +2811,25 @@ fi
 }
 
 cloudflaredargo(){
-if [ ! -e /etc/s-box/cloudflared ]; then
+local arch digest tmp version=2026.12.0 target=/etc/s-box/cloudflared
 case $(uname -m) in
-armv7l) cpu=arm;;
-aarch64) cpu=arm64;;
-x86_64) cpu=amd64;;
+armv7l) arch=arm; digest=df03c66aee487f6b4e51329ae170eb1179ccfd967bf0bca9e992966bc36a04a0;;
+aarch64) arch=arm64; digest=113022beb797eb4bb1fa4a32f451aac7ea013dbfad1a55ee22b59c424bf2d373;;
+x86_64) arch=amd64; digest=55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef;;
+*) red "当前 CPU 架构不支持安装 cloudflared"; return 1;;
 esac
-curl -L -o /etc/s-box/cloudflared -# --retry 2 https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$cpu
-#curl -L -o /etc/s-box/cloudflared -# --retry 2 https://gitlab.com/rwkgyg/sing-box-yg/-/raw/main/$cpu
-chmod +x /etc/s-box/cloudflared
+if [[ ! -x $target ]] || ! printf '%s  %s\n' "$digest" "$target" | sha256sum -c - >/dev/null 2>&1; then
+    tmp=$(mktemp /etc/s-box/.cloudflared.XXXXXX) || return 1
+    if ! curl -fsSL --retry 2 --connect-timeout 10 --max-time 120 -o "$tmp" \
+        "https://github.com/cloudflare/cloudflared/releases/download/$version/cloudflared-linux-$arch" ||
+        ! printf '%s  %s\n' "$digest" "$tmp" | sha256sum -c - >/dev/null 2>&1 ||
+        ! chmod 755 "$tmp" || ! mv -f -- "$tmp" "$target"; then
+        rm -f -- "$tmp"
+        red "cloudflared $version 下载、校验或安装失败"
+        return 1
+    fi
 fi
-green "Argo版本：V$(/etc/s-box/cloudflared version 2>/dev/null | awk '{print $3}')"
+green "Argo版本：V$version"
 }
 
 cfargoym(){
@@ -2830,7 +2845,7 @@ yellow "2：停止Argo固定隧道"
 yellow "0：返回上层"
 readp "请选择【0-2】：" menu
 if [ "$menu" = "1" ]; then
-cloudflaredargo
+cloudflaredargo || return 1
 readp "输入Argo固定隧道Token: " argotoken
 readp "输入Argo固定隧道域名: " argoym
 vm_port=$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.inbounds[1].listen_port')
@@ -2908,7 +2923,7 @@ yellow "0：返回上层"
 readp "请选择【0-2】：" menu
 if [ "$menu" = "1" ]; then
 green "请稍等……"
-cloudflaredargo
+cloudflaredargo || return 1
 ps -ef | grep "[l]ocalhost:$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.inbounds[1].listen_port')" | awk '{print $2}' | xargs kill 2>/dev/null
 nohup /etc/s-box/cloudflared tunnel --url http://localhost:$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.inbounds[1].listen_port') --edge-ip-version auto --no-autoupdate --protocol http2 > /etc/s-box/argo.log 2>&1 &
 sleep 20
@@ -2980,7 +2995,7 @@ short_id=$(/etc/s-box/sing-box generate rand --hex 4)
 sbgeodb
 red "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
 green "五、自动生成warp-wireguard出站账户"
-warpwg
+warpwg || return 1
 inssbjsonser
 sbservice
 sbactive
@@ -3953,19 +3968,22 @@ warp_info=$(reg)
 warp_reserved=$(reserved) 
 result
 }
+local output new_key new_v6 new_reserved
 output=$(warpcode)
-if ! echo "$output" 2>/dev/null | grep -w "private_key" > /dev/null; then
-v6=2606:4700:110:860e:738f:b37:f15:d38d
-pvk=g9I2sgUH6OCbIBTehkEfVEnuvInHYZvPOFhWchMLSc4=
-res=[33,217,129]
-else
-pvk=$(echo "$output" | sed -n 4p | awk '{print $2}' | tr -d ' "' | sed 's/.$//')
-v6=$(echo "$output" | sed -n 7p | awk '{print $2}' | tr -d ' "')
-res=$(echo "$output" | sed -n 1p | awk -F":" '{print $NF}' | tr -d ' ' | sed 's/.$//')
+new_key=$(printf '%s\n' "$output" | sed -n 4p | awk '{print $2}' | tr -d ' "' | sed 's/.$//')
+new_v6=$(printf '%s\n' "$output" | sed -n 7p | awk '{print $2}' | tr -d ' "')
+new_reserved=$(printf '%s\n' "$output" | sed -n 1p | awk -F":" '{print $NF}' | tr -d ' ' | sed 's/.$//')
+if ! [[ $new_key =~ ^[A-Za-z0-9+/]{43}=$ && $new_v6 =~ ^[0-9A-Fa-f:]+$ && $new_v6 == *:* ]] ||
+    ! jq -e 'type == "array" and length == 3 and all(.[]; type == "number" and floor == . and . >= 0 and . < 256)' \
+        <<< "$new_reserved" >/dev/null 2>&1; then
+    red "无法注册新的 WARP 账户，此操作已停止。" >&2
+    return 1
 fi
-blue "Private_key私钥：$pvk"
-blue "IPV6地址：$v6"
-blue "reserved值：$res"
+pvk=$new_key
+v6=$new_v6
+res=$new_reserved
+green "已为本机注册 WARP 账户"
+
 }
 
 changewg(){
@@ -3985,7 +4003,6 @@ wgpo=$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.endpoints[] | .peers[].port'
 fi
 echo
 green "当前warp-wireguard可更换的参数如下："
-green "Private_key私钥：$wgprkey"
 green "IPV6地址：$wgipv6"
 green "Reserved值：$wgres"
 green "对端IP：$wgip:$wgpo"
@@ -3994,18 +4011,22 @@ yellow "1：更换warp-wireguard账户"
 yellow "0：返回上层"
 readp "请选择【0-1】：" menu
 if [ "$menu" = "1" ]; then
-green "最新随机生成普通warp-wireguard账户如下"
-warpwg
+green "生成新的 WARP 账户，或输入自有账户的参数。"
+warpwg || return 1
 echo
-readp "输入自定义Private_key：" menu
+read -rs -p "输入自定义 Private_key（回车使用新账户）：" menu
+printf '\n'
+menu=${menu:-$pvk}
+[[ $menu =~ ^[A-Za-z0-9+/]{43}=$ ]] || { red "WireGuard 私钥格式错误"; return 1; }
 sed -i "163s#$wgprkey#$menu#g" /etc/s-box/sb10.json
 sed -i "132s#$wgprkey#$menu#g" /etc/s-box/sb11.json
-readp "输入自定义IPV6地址：" menu
+readp "输入自定义 IPv6 地址（回车使用新账户）：" menu
+menu=${menu:-$v6}
 sed -i "161s/$wgipv6/$menu/g" /etc/s-box/sb10.json
 sed -i "130s/$wgipv6/$menu/g" /etc/s-box/sb11.json
-readp "输入自定义Reserved值 (格式：数字,数字,数字)，如无值则回车跳过：" menu
-if [ -z "$menu" ]; then
-menu=0,0,0
+readp "输入 Reserved（数字,数字,数字，回车使用新账户）：" menu
+if [[ -z $menu ]]; then
+menu=${res:1:-1}
 fi
 sed -i "165s/$wgres/$menu/g" /etc/s-box/sb10.json
 sed -i "142s/$wgres/$menu/g" /etc/s-box/sb11.json
@@ -4568,9 +4589,9 @@ upsbcroe(){
 sbactive
 lapre
 [[ $inscore =~ ^[0-9.]+$ ]] && lat="【已安装v$inscore】" || pre="【已安装v$inscore】"
-green "1：升级/切换Sing-box最新正式版 v$latcore  ${bblue}${lat}${plain}"
-green "2：升级/切换Sing-box最新测试版 v$precore  ${bblue}${pre}${plain}"
-green "3：切换Sing-box某个正式版或测试版，需指定版本号 (建议1.10.0以上版本)"
+green "1：升级到推荐内核（正式版符合安全要求时优先） ${bblue}${lat}${plain}"
+green "2：升级到符合安全要求的测试版 ${bblue}${pre}${plain}"
+green "3：指定内核版本（最低 1.15.0-alpha.17）"
 green "0：返回上层"
 readp "请选择【0-3】：" menu
 if [ "$menu" = "1" ]; then
@@ -4579,9 +4600,7 @@ elif [ "$menu" = "2" ]; then
 upcore=$(sbcorelatest pre)
 elif [ "$menu" = "3" ]; then
 echo
-red "注意: 版本号在 https://github.com/SagerNet/sing-box/tags 可查，且有Downloads字样 (必须1.10系或者1.30系以上版本)"
-green "正式版版本号格式：数字.数字.数字 (例：1.10.7   注意，1.10系列内核支持geosite分流，1.10以上内核不支持geosite分流"
-green "测试版版本号格式：数字.数字.数字-alpha或rc或beta.数字 (例：1.13.0-alpha或rc或beta.1)"
+green "可安装版本需至少为 1.15.0-alpha.17，并有官方发布的 SHA-256。"
 readp "请输入Sing-box版本号：" upcore
 else
 sb
@@ -4743,20 +4762,31 @@ fi
 }
 
 acme(){
-#bash <(curl -Ls https://gitlab.com/rwkgyg/acme-script/raw/main/acme.sh)
-bash <(curl -Ls https://raw.githubusercontent.com/yonggekkk/acme-yg/main/acme.sh)
+yellow "证书一键申请已暂停。请使用发行版提供的证书工具，在 /root/ygkkkca 中安装 cert.crt 和 private.key。"
 }
 cfwarp(){
-#bash <(curl -Ls https://gitlab.com/rwkgyg/CFwarp/raw/main/CFwarp.sh)
-bash <(curl -Ls https://raw.githubusercontent.com/yonggekkk/warp-yg/main/CFwarp.sh)
+yellow "第三方 WARP 系统安装脚本已暂停。WARP WireGuard 出站配置仍可在主菜单 3 中管理。"
 }
 bbr(){
 if [[ $vi =~ lxc|openvz ]]; then
-yellow "当前VPS的架构为 $vi，不支持开启原版BBR加速" && sleep 2 && exit 
-else
-green "点击任意键，即可开启BBR加速，ctrl+c退出"
-bash <(curl -Ls https://raw.githubusercontent.com/teddysun/across/master/bbr.sh)
+yellow "当前 VPS 类型 $vi 不能从容器内设置宿主机 BBR"
+return 1
 fi
+modprobe tcp_bbr >/dev/null 2>&1 || true
+if ! sysctl -n net.ipv4.tcp_available_congestion_control | grep -qw bbr; then
+red "当前系统内核不支持 BBR，请通过发行版更新内核"
+return 1
+fi
+local config=/etc/sysctl.d/99-sbyg-bbr.conf tmp
+mkdir -p /etc/sysctl.d || return 1
+tmp=$(mktemp /etc/sysctl.d/.sbyg-bbr.XXXXXX) || return 1
+if ! printf 'net.ipv4.tcp_congestion_control = bbr\n' > "$tmp" ||
+    ! sysctl -p "$tmp" || ! mv -f -- "$tmp" "$config"; then
+rm -f -- "$tmp"
+red "应用 BBR 设置失败"
+return 1
+fi
+green "已启用系统内核自带的 BBR"
 }
 
 showprotocol(){
@@ -4878,153 +4908,27 @@ fi
 }
 
 inssbwpph(){
-sbactive
-ins(){
-if [ ! -e /etc/s-box/sbwpph ]; then
-case $(uname -m) in
-aarch64) cpu=arm64;;
-x86_64) cpu=amd64;;
-*) red "WARP-plus-Socks5暂不支持$(uname -m)架构" && return 1;;
-esac
-curl -fL -o /etc/s-box/sbwpph -# --retry 2 ${sbrepo}/sbwpph_$cpu
-# 校验下载内容的 SHA256（与仓库内记录的程序一致才运行，避免下载损坏或被替换后以 root 执行）
-case $cpu in
-amd64) sbwpph_sha=93c7c5d7cb2c82cef44de782ae030b5f8fdb15038e3e95662e451bce7d3ee531;;
-arm64) sbwpph_sha=4a8f0419e4b848b99017128d532bd760f6daa4a7b0bc9f59ff166105db5c6e33;;
-esac
-if [[ $(sha256sum /etc/s-box/sbwpph 2>/dev/null | awk '{print $1}') != "$sbwpph_sha" ]]; then
-rm -f /etc/s-box/sbwpph
-red "WARP-plus-Socks5 程序下载失败或校验不通过（SHA256 不符），已删除，未运行" && return 1
-fi
-chmod +x /etc/s-box/sbwpph
-fi
-ps -ef | grep '[s]bwpph' | awk '{print $2}' | xargs kill 2>/dev/null
-v4v6
-if [[ -n $v4 ]]; then
-sw46=4
-else
-red "IPV4不存在，确保安装过WARP-IPV4模式"
-sw46=6
-fi
-echo
-readp "设置WARP-plus-Socks5端口（回车跳过端口默认40000）：" port
-if [[ -z $port ]]; then
-port=40000
-until [[ -z $(ss -tunlp | grep -w udp | awk '{print $5}' | sed 's/.*://g' | grep -w "$port") && -z $(ss -tunlp | grep -w tcp | awk '{print $5}' | sed 's/.*://g' | grep -w "$port") ]] 
-do
-[[ -n $(ss -tunlp | grep -w udp | awk '{print $5}' | sed 's/.*://g' | grep -w "$port") || -n $(ss -tunlp | grep -w tcp | awk '{print $5}' | sed 's/.*://g' | grep -w "$port") ]] && yellow "\n端口被占用，请重新输入端口" && readp "自定义端口:" port
-done
-else
-until [[ -z $(ss -tunlp | grep -w udp | awk '{print $5}' | sed 's/.*://g' | grep -w "$port") && -z $(ss -tunlp | grep -w tcp | awk '{print $5}' | sed 's/.*://g' | grep -w "$port") ]]
-do
-[[ -n $(ss -tunlp | grep -w udp | awk '{print $5}' | sed 's/.*://g' | grep -w "$port") || -n $(ss -tunlp | grep -w tcp | awk '{print $5}' | sed 's/.*://g' | grep -w "$port") ]] && yellow "\n端口被占用，请重新输入端口" && readp "自定义端口:" port
-done
-fi
-s5port=$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.outbounds[] | select(.type == "socks") | .server_port')
-[[ "$sbnh" == "1.10" ]] && num=10 || num=11
-sed -i "127s/$s5port/$port/g" /etc/s-box/sb10.json
-sed -i "165s/$s5port/$port/g" /etc/s-box/sb11.json
-cp /etc/s-box/sb${num}.json /etc/s-box/sb.json
-restartsb
-}
-uninswpph(){
-ps -ef | grep '[s]bwpph' | awk '{print $2}' | xargs kill 2>/dev/null
-rm -rf /etc/s-box/sbwpph.log
-crontab -l 2>/dev/null > "$sbcron"
-sed -i '/sbwpph/d' "$sbcron"
-crontab "$sbcron" >/dev/null 2>&1
-: > "$sbcron"
-rm -rf /etc/local.d/alpinews5.start
-}
-aplws5(){
-if command -v apk >/dev/null 2>&1; then
-cat > /etc/local.d/alpinews5.start <<'EOF'
-#!/bin/bash
-sleep 10
-nohup $(cat /etc/s-box/sbwpph.log 2>/dev/null)
-EOF
-chmod +x /etc/local.d/alpinews5.start
-rc-update add local default >/dev/null 2>&1
-else
-crontab -l 2>/dev/null > "$sbcron"
-sed -i '/sbwpph/d' "$sbcron"
-echo '@reboot sleep 10 && /bin/bash -c "nohup $(cat /etc/s-box/sbwpph.log 2>/dev/null) &"' >> "$sbcron"
-crontab "$sbcron" >/dev/null 2>&1
-: > "$sbcron"
-fi
-}
-echo
-yellow "1：重置启用WARP-plus-Socks5本地Warp代理模式"
-yellow "2：重置启用WARP-plus-Socks5多地区Psiphon代理模式"
-yellow "3：停止WARP-plus-Socks5代理模式"
-yellow "0：返回上层"
-readp "请选择【0-3】：" menu
-if [ "$menu" = "1" ]; then
-ins || exit
-nohup /etc/s-box/sbwpph -b 127.0.0.1:$port -$sw46 --endpoint 162.159.192.1:2408 >/dev/null 2>&1 &
-green "申请IP中……请稍等……" && sleep 20
-resv1=$(curl -sm3 --socks5 localhost:$port icanhazip.com)
-resv2=$(curl -sm3 -x socks5h://localhost:$port icanhazip.com)
-if [[ -z $resv1 && -z $resv2 ]]; then
-red "WARP-plus-Socks5的IP获取失败" && uninswpph && exit
-else
-echo "/etc/s-box/sbwpph -b 127.0.0.1:$port -$sw46 --endpoint 162.159.192.1:2408 >/dev/null 2>&1" > /etc/s-box/sbwpph.log
-aplws5
-green "WARP-plus-Socks5的IP获取成功，可进行Socks5代理分流"
-fi
-elif [ "$menu" = "2" ]; then
-ins || exit
-echo '
-奥地利（AT）
-澳大利亚（AU）
-比利时（BE）
-保加利亚（BG）
-加拿大（CA）
-瑞士（CH）
-捷克 (CZ)
-德国（DE）
-丹麦（DK）
-爱沙尼亚（EE）
-西班牙（ES）
-芬兰（FI）
-法国（FR）
-英国（GB）
-克罗地亚（HR）
-匈牙利 (HU)
-爱尔兰（IE）
-印度（IN）
-意大利 (IT)
-日本（JP）
-立陶宛（LT）
-拉脱维亚（LV）
-荷兰（NL）
-挪威 (NO)
-波兰（PL）
-葡萄牙（PT）
-罗马尼亚 (RO)
-塞尔维亚（RS）
-瑞典（SE）
-新加坡 (SG)
-斯洛伐克（SK）
-美国（US）
-'
-readp "可选择国家地区（输入末尾两个大写字母，如美国，则输入US）：" guojia
-nohup /etc/s-box/sbwpph -b 127.0.0.1:$port --cfon --country $guojia -$sw46 --endpoint 162.159.192.1:2408 >/dev/null 2>&1 &
-green "申请IP中……请稍等……" && sleep 20
-resv1=$(curl -sm3 --socks5 localhost:$port icanhazip.com)
-resv2=$(curl -sm3 -x socks5h://localhost:$port icanhazip.com)
-if [[ -z $resv1 && -z $resv2 ]]; then
-red "WARP-plus-Socks5的IP获取失败，尝试换个国家地区吧" && uninswpph && exit
-else
-echo "/etc/s-box/sbwpph -b 127.0.0.1:$port --cfon --country $guojia -$sw46 --endpoint 162.159.192.1:2408 >/dev/null 2>&1" > /etc/s-box/sbwpph.log
-aplws5
-green "WARP-plus-Socks5的IP获取成功，可进行Socks5代理分流"
-fi
-elif [ "$menu" = "3" ]; then
-uninswpph && green "已停止WARP-plus-Socks5代理功能"
-else
-sb
-fi
+local choice cron
+ yellow "附带内核含已知漏洞，已停用 WARP-plus/Psiphon 的新安装和重新启用。"
+ yellow "1：停止原有 WARP-plus-Socks5 并取消开机启动"
+ yellow "0：返回上层"
+ readp "请选择【0-1】：" choice
+ [[ $choice == 1 ]] || return 0
+ if command -v crontab >/dev/null 2>&1; then
+    cron=$(crontab -l 2>/dev/null) && {
+        printf '%s\n' "$cron" | sed '\|^@reboot .*nohup $(cat /etc/s-box/sbwpph\.log |d' | crontab - || return 1
+    }
+ fi
+ rm -f -- /etc/local.d/alpinews5.start /etc/s-box/sbwpph.log || return 1
+ local exe executable
+ for exe in /proc/[0-9]*/exe; do
+    executable=$(readlink "$exe" 2>/dev/null) || continue
+    if [[ $executable == /etc/s-box/sbwpph || $executable == '/etc/s-box/sbwpph (deleted)' ]]; then
+        local pid=\${exe%/exe}
+        kill "\${pid##*/}" 2>/dev/null || true
+    fi
+ done
+ green "已执行旧版 WARP-plus-Socks5 的停止操作，并清理开机启动项。"
 }
 
 sbagentchk(){

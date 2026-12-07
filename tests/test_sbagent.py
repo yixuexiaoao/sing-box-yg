@@ -865,7 +865,8 @@ import io as _core_io, tarfile as _core_tar
 from unittest.mock import patch as _patch
 
 
-def core_fixture_package(url, _limit):
+@A.functools.lru_cache(maxsize=8)
+def core_fixture_package(url):
     version = url.split("/")[-2][1:]
     name = "sing-box-%s-linux-amd64/sing-box" % version
     body = ("sing-box version " + version + "\n").encode()
@@ -875,6 +876,10 @@ def core_fixture_package(url, _limit):
         entry.size = len(body)
         archive.addfile(entry, _core_io.BytesIO(body))
     return output.getvalue()
+
+
+def core_fixture_digest(version, cpu, asset):
+    return A.hashlib.sha256(core_fixture_package(f"/v{version}/{asset}")).hexdigest()
 
 
 with tempfile.TemporaryDirectory(dir=T) as core_dir:
@@ -897,29 +902,37 @@ with tempfile.TemporaryDirectory(dir=T) as core_dir:
         return core_restarts.pop(0) if core_restarts else (0, "")
 
     with _patch.object(A, "SB_DIR", core_dir), _patch.object(A, "SB_BIN", core_bin), \
-            _patch.object(A, "core_arch", return_value="amd64"), _patch.object(A, "http_get", side_effect=core_fixture_package), \
+            _patch.object(A, "core_arch", return_value="amd64"), _patch.object(A, "http_get", side_effect=lambda url, _limit: core_fixture_package(url.removeprefix(A.CORE_RELEASE))), \
+            _patch.object(A, "core_digest", side_effect=core_fixture_digest), \
             _patch.object(A, "runs", side_effect=core_run), _patch.object(A, "svc_restart", side_effect=core_restart), \
             _patch.object(A, "svc_active", return_value=True), _patch.object(A, "_sleep_active", return_value=True):
-        upgraded = A.do_core_upgrade({"version": "1.14.6"})
-        check(upgraded["to"] == "1.14.6" and core_checked == [core_config] and A.read(core_config) == modern and
+        upgraded = A.do_core_upgrade({"version": "1.15.0-alpha.17"})
+        check(upgraded["to"] == "1.15.0-alpha.17" and core_checked == [core_config] and A.read(core_config) == modern and
               A.read(os.path.join(upgraded["backup"], "sb.json")) == modern,
-              "1.14.5 to 1.14.6 checks and keeps the active config, including its Schema and native API")
+              "1.14.5 to 1.15.0-alpha.17 checks and keeps the active config, including its Schema and native API")
+        with _patch.object(A, "core_digest", return_value="0" * 64):
+            try:
+                A.do_core_upgrade({"version": "1.15.0-alpha.18"})
+                check(False, "core digest mismatch rejected")
+            except RuntimeError as e:
+                check("SHA-256" in str(e) and "1.15.0-alpha.17" in A.read(core_bin),
+                      "core digest mismatch leaves installed core untouched")
         core_restarts[:] = [(1, "simulated restart failure"), (0, "")]
         try:
-            A.do_core_upgrade({"version": "1.14.7"})
+            A.do_core_upgrade({"version": "1.15.0-alpha.18"})
             check(False, "reported restart failure restores the prior core")
         except RuntimeError as e:
-            check("已恢复为 1.14.6" in str(e) and "1.14.6" in A.read(core_bin) and A.read(core_config) == modern,
+            check("已恢复为 1.15.0-alpha.17" in str(e) and "1.15.0-alpha.17" in A.read(core_bin) and A.read(core_config) == modern,
                   "reported restart failure restores the prior core and keeps its config")
 
-check(all(A.core_version_allowed(v) for v in ("1.4.5", "1.5.0-rc.5", "1.10.7", "1.13.0-beta.1")),
+check(all(A.core_version_allowed(v) for v in ("1.15.0-alpha.17", "1.15.0-beta.1", "1.15.0", "1.15.1")),
       "fixed and later core versions accepted")
-for affected in ("1.4.4", "1.4.5-rc.1", "1.5.0-beta.1", "1.5.0-rc.4"):
+for affected in ("1.4.4", "1.4.5-rc.1", "1.5.0-beta.1", "1.5.0-rc.4", "1.10.7", "1.14.8", "1.15.0-alpha.16"):
     try:
         A.do_core_upgrade({"version": affected})
         check(False, "old core rejected: " + affected)
     except ValueError as e:
-        check("CVE-2023-43644" in str(e), "old core blocked before download: " + affected)
+        check(A.CORE_MIN_VERSION in str(e), "old core blocked before download: " + affected)
 for bad in ("../../x", "1.2.3;id", "1.2", "latest2", "http://x/1.2.3"):
     try:
         A.do_core_upgrade({"version": bad})
@@ -958,6 +971,8 @@ if os.name != "nt" and A.core_arch():
     rs = _hs2.HTTPServer(("127.0.0.1", 0), _R)
     threading.Thread(target=rs.serve_forever, daemon=True).start()
     A.CORE_RELEASE = "http://127.0.0.1:%d" % rs.server_address[1]
+    saved_core_digest = A.core_digest
+    A.core_digest = lambda ver, _cpu, asset: A.hashlib.sha256(rel[f"/v{ver}/{asset}"]).hexdigest()
     old_bin = open(A.SB_BIN, "rb").read()
     state = {"active": True}
     A.svc_restart = lambda n: (0, "")
@@ -984,6 +999,7 @@ if os.name != "nt" and A.core_arch():
         A.do_core_upgrade({"version": "9.8.4"}); check(False, "unstable core rolled back")
     except RuntimeError as e:
         check("恢复" in str(e) and open(A.SB_BIN, "rb").read() == after, "core that does not stay running is rolled back")
+    A.core_digest = saved_core_digest
     rs.shutdown()
 # ---------------- API 对接信息中的服务器地址：不能是主机名或内网IP（谷歌云网卡上只有内网IP）
 A.write(A.API_CONF, json.dumps({"port": 12345, "token": "t" * 32, "path": "/p"}))

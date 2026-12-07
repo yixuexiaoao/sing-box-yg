@@ -338,56 +338,9 @@ done
 }
 
 download_and_run_singbox() {
-if [ ! -s sb.txt ] && [ ! -s ag.txt ]; then
-DOWNLOAD_DIR="." && mkdir -p "$DOWNLOAD_DIR" && FILE_INFO=()
-FILE_INFO=("https://github.com/yonggekkk/Cloudflare_vless_trojan/releases/download/serv00/sb web" "https://github.com/yonggekkk/Cloudflare_vless_trojan/releases/download/serv00/server bot")
-declare -A FILE_MAP
-generate_random_name() {
-    local chars=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890
-    local name=""
-    for i in {1..6}; do
-        name="$name${chars:RANDOM%${#chars}:1}"
-    done
-    echo "$name"
-}
-
-download_with_fallback() {
-    local URL=$1
-    local NEW_FILENAME=$2
-
-    curl -L -sS --max-time 2 -o "$NEW_FILENAME" "$URL" &
-    CURL_PID=$!
-    CURL_START_SIZE=$(stat -c%s "$NEW_FILENAME" 2>/dev/null || echo 0)
-    
-    sleep 1
-    CURL_CURRENT_SIZE=$(stat -c%s "$NEW_FILENAME" 2>/dev/null || echo 0)
-    
-    if [ "$CURL_CURRENT_SIZE" -le "$CURL_START_SIZE" ]; then
-        kill $CURL_PID 2>/dev/null
-        wait $CURL_PID 2>/dev/null
-        wget -q -O "$NEW_FILENAME" "$URL"
-        echo -e "\e[1;32mDownloading $NEW_FILENAME by wget\e[0m"
-    else
-        wait $CURL_PID
-        echo -e "\e[1;32mDownloading $NEW_FILENAME by curl\e[0m"
-    fi
-}
-
-for entry in "${FILE_INFO[@]}"; do
-    URL=$(echo "$entry" | cut -d ' ' -f 1)
-    RANDOM_NAME=$(generate_random_name)
-    NEW_FILENAME="$DOWNLOAD_DIR/$RANDOM_NAME"
-    
-    if [ -e "$NEW_FILENAME" ]; then
-        echo -e "\e[1;32m$NEW_FILENAME already exists, Skipping download\e[0m"
-    else
-        download_with_fallback "$URL" "$NEW_FILENAME"
-    fi
-    
-    chmod +x "$NEW_FILENAME"
-    FILE_MAP[$(echo "$entry" | cut -d ' ' -f 2)]="$NEW_FILENAME"
-done
-wait
+if [[ ! -s sb.txt && ! -s ag.txt ]]; then
+    printf '%s\n' 'Serv00 新装已暂停，等待可核验的修补版 FreeBSD 内核和隧道程序。' >&2
+    return 1
 fi
 
 if [ ! -e private_key.txt ]; then
@@ -516,52 +469,12 @@ openssl req -new -x509 -days 3650 -key "private.key" -out "cert.pem" -subj "/CN=
       }
     }
  ],
-     "outbounds": [
-     {
-        "type": "wireguard",
-        "tag": "wg",
-        "server": "162.159.192.200",
-        "server_port": 4500,
-        "local_address": [
-                "172.16.0.2/32",
-                "2606:4700:110:8f77:1ca9:f086:846c:5f9e/128"
-        ],
-        "private_key": "wIxszdR2nMdA7a2Ul3XQcniSfSZqdqjPb6w6opvf5AU=",
-        "peer_public_key": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
-        "reserved": [
-            126,
-            246,
-            173
-        ]
-    },
-    {
-      "type": "direct",
-      "tag": "direct"
-    }
+  "outbounds": [
+    { "type": "direct", "tag": "direct" }
   ],
-   "route": {
-EOF
-if [[ "$nb" =~ 14|15 ]]; then
-cat >> config.json <<EOF 
-    "rules": [
-    {
-     "domain": [
-     "jnn-pa.googleapis.com"
-      ],
-     "outbound": "wg"
-     }
-    ],
-    "final": "direct"
-    }  
+  "route": { "final": "direct" }
 }
 EOF
-else
-  cat >> config.json <<EOF
-    "final": "direct"
-    }  
-}
-EOF
-fi
 
 if ! ps aux | grep '[r]un -c con' > /dev/null; then
 ps aux | grep '[r]un -c con' | awk '{print $2}' | xargs -r kill -9 > /dev/null 2>&1
@@ -1547,7 +1460,7 @@ reym=$(<$WORKDIR/reym.txt)
 ARGO_DOMAIN=$(cat "$WORKDIR/ARGO_DOMAIN.log" 2>/dev/null)
 ARGO_AUTH=$(cat "$WORKDIR/ARGO_AUTH.log" 2>/dev/null)
 check_port >/dev/null 2>&1
-download_and_run_singbox >/dev/null 2>&1
+download_and_run_singbox >/dev/null || exit 1
 get_links
 }
 

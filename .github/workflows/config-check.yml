@@ -207,20 +207,22 @@ jobs:
           sudo python3 tests/api_client.py restart > /dev/null && sleep 3 && systemctl is-active sing-box
           if sudo python3 tests/api_client.py upgrade; then echo "::error title=perm::upgrade allowed without upgrade permission"; exit 1; fi
           if sudo python3 tests/api_client.py coreupgrade '{"version":"latest"}'; then echo "::error title=perm::coreupgrade allowed without upgrade permission"; exit 1; fi
-          # 0b) 本机授予 upgrade 后，经 API 切换到另一个真实的 sing-box 正式版，再切回最新版
+          # 0b) 经 API 升级到固定修补版，校验配置保留及旧内核拒绝
           sudo python3 /etc/s-box/sbagent.py apiset --perms read,links,manage,upgrade > /dev/null
           sleep 4
           sudo sed -i '1i// sbagent core compatibility fixture' /etc/s-box/sb.json
           active_config=$(sudo sha256sum /etc/s-box/sb.json)
           cur=$(sudo /etc/s-box/sing-box version | awk '/version/{print $NF}')
-          target=$(curl -s https://data.jsdelivr.com/v1/package/gh/SagerNet/sing-box | jq -r --arg c "$cur" '[.versions[] | select(test("^1[.](1[1-9])[.][0-9]+$")) | select(. != $c)] | .[0]')
+          target=1.15.0-alpha.17
           echo "core: $cur -> $target"
           sudo python3 tests/api_client.py coreupgrade "{\"version\":\"$target\"}"
           got=$(sudo /etc/s-box/sing-box version | awk '/version/{print $NF}')
           if [[ "$got" != "$target" ]] || ! systemctl is-active --quiet sing-box; then echo "::error title=coreupgrade::core=$got want=$target"; sudo tail -n 20 /etc/s-box/sing-box.log; exit 1; fi
-          sudo python3 tests/api_client.py coreupgrade '{"version":"latest"}' > /dev/null
-          got=$(sudo /etc/s-box/sing-box version | awk '/version/{print $NF}')
-          if [[ "$got" != "$cur" ]] || ! systemctl is-active --quiet sing-box; then echo "::error title=coreupgrade::switch back failed core=$got want=$cur"; exit 1; fi
+          for old in 1.10.7 1.14.8 1.15.0-alpha.16; do
+            if sudo python3 tests/api_client.py coreupgrade "{\"version\":\"$old\"}"; then
+              echo "::error title=coreupgrade::affected version $old accepted"; exit 1
+            fi
+          done
           if [[ $(sudo sha256sum /etc/s-box/sb.json) != "$active_config" ]]; then echo "::error title=coreupgrade::same-family switching changed the active configuration"; exit 1; fi
           if sudo python3 tests/api_client.py coreupgrade '{"version":"1.2.3;id"}'; then echo "::error title=coreupgrade::malformed version accepted"; exit 1; fi
           # 1) 正常升级：替换文件，由独立的 systemd 单元重启 agent
@@ -269,12 +271,12 @@ jobs:
       - name: core download from GitHub (sbcorelatest + sbcorefetch, as used by install and menu 8)
         run: |
           src=$(mktemp)
-          { sed -n '/^red(){/p;/^yellow(){/p' sb.sh; sed -n '/^sbcorevalid(){/,/^}/p;/^sbcorelatest(){/,/^}/p;/^sbcorefetch(){/,/^}/p;/^lapre(){/,/^}/p' sb.sh; } > "$src"
+          { sed -n '/^red(){/p;/^yellow(){/p' sb.sh; sed -n '/^sbcorevalid(){/,/^}/p;/^sbcorelatest(){/,/^}/p;/^sbcorehash(){/,/^}/p;/^sbcorefetch(){/,/^}/p;/^lapre(){/,/^}/p' sb.sh; } > "$src"
           D=$(mktemp -d)
           bash -c "source $src; cpu=amd64; SBCORE_DIR=$D; SBCORE_QUIET=-sS
             v=\$(sbcorelatest) && echo \"latest: \$v\" || exit 1
             b=\$(sbcorefetch \"\$v\") && \"\$b\" version | head -n1 || exit 1
-            b=\$(sbcorefetch 1.10.7) && \"\$b\" version | grep -q 1.10.7 || exit 1
+            if sbcorefetch 1.10.7 >/dev/null; then exit 1; fi
             if sbcorefetch 99.99.99 >/dev/null; then echo '::error title=core::nonexistent version reported as downloaded'; exit 1; fi"
       - name: open chosen ports in the active firewall (real ufw, then real iptables)
         run: |

@@ -3,6 +3,8 @@
 [维护手册与更新排查](MAINTENANCE.md)
 ### 二、Serv00/Hostuno-sb-yg多平台一键三协议共存脚本（Serv00/Hostuno专用）
 
+> Serv00/Hostuno 新装暂缓，等待可核验的修补版 FreeBSD 附件。VPS 内核安装和升级要求至少为 `1.15.0-alpha.17`。见 [组件安全更新](SECURITY.md#2026-12-07-组件安全更新)。
+
 ### 注：本项目分享订阅节点都为本地化生成，不使用节点转换、订阅器等第三方外链引用，无需担心节点订阅被外链作者查看
 
 ### 交流平台：[甬哥博客地址](https://ygkkk.blogspot.com)、[甬哥YouTube频道](https://www.youtube.com/@ygkkk)、[甬哥TG电报群组](https://t.me/+jZHc6-A-1QQ5ZGVl)、[甬哥TG电报频道](https://t.me/+DkC9ZZUgEFQzMTZl)
