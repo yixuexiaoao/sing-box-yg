@@ -32,16 +32,77 @@ jobs:
 
       - name: Download sing-box
         id: dl
+        shell: python
+        env:
+          CORE_TRACK: ${{ matrix.core }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          case "${{ matrix.core }}" in
-            latest) v=$(curl -sL https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r .tag_name | sed 's/^v//') ;;
-            prerelease) v=$(curl -sL "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=20" | jq -r '[.[]|select(.prerelease)][0].tag_name' | sed 's/^v//') ;;
-            *) v="${{ matrix.core }}" ;;
-          esac
-          echo "version=$v" >> "$GITHUB_OUTPUT"
-          curl -sL -o sb.tgz "https://github.com/SagerNet/sing-box/releases/download/v$v/sing-box-$v-linux-amd64.tar.gz"
-          tar xzf sb.tgz && mv "sing-box-$v-linux-amd64/sing-box" ./sing-box-bin
-          ./sing-box-bin version
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import tarfile
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+
+          def download(url, destination, *options):
+              result = subprocess.run(
+                  ["curl", "--fail", "--silent", "--show-error", "--location",
+                   "--connect-timeout", "10", "--max-time", "90", "--retry", "3",
+                   "--retry-max-time", "60", "--retry-connrefused",
+                   "--output", str(destination), "--write-out", "%{http_code}",
+                   *options, url],
+                  stdout=subprocess.PIPE, text=True,
+              )
+              if result.returncode or result.stdout.strip() != "200":
+                  status = result.stdout.strip() or "000"
+                  raise ValueError(f"HTTP {status}, curl exit {result.returncode}: {url}")
+
+          track = os.environ["CORE_TRACK"]
+          token = os.environ.pop("GH_TOKEN")
+          api = "https://api.github.com/repos/SagerNet/sing-box/releases"
+          try:
+              with TemporaryDirectory(dir=".") as directory:
+                  work = Path(directory).resolve()
+                  tag = f"v{track}"
+                  if track in ("latest", "prerelease"):
+                      metadata = work / "release.json"
+                      url = f"{api}/latest" if track == "latest" else f"{api}?per_page=20"
+                      download(url, metadata, "--header", f"Authorization: Bearer {token}")
+                      releases = json.loads(metadata.read_text(encoding="utf-8"))
+                      if track == "prerelease":
+                          if not isinstance(releases, list):
+                              raise ValueError("expected a JSON array from the GitHub releases API")
+                          release = next((item for item in releases if isinstance(item, dict)
+                                          and item.get("prerelease") is True), None)
+                      else:
+                          release = releases
+                      tag = release.get("tag_name") if isinstance(release, dict) else None
+                  if not isinstance(tag, str) or not re.fullmatch(
+                      r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?", tag
+                  ):
+                      raise ValueError("GitHub returned no valid release tag")
+
+                  version = tag[1:]
+                  asset = f"sing-box-{version}-linux-amd64"
+                  package = work / "sing-box.tar.gz"
+                  download(f"https://github.com/SagerNet/sing-box/releases/download/{tag}/{asset}.tar.gz", package)
+                  binary = work / "sing-box-bin"
+                  with tarfile.open(package, "r:gz") as archive:
+                      member = archive.getmember(f"{asset}/sing-box")
+                      if not member.isfile():
+                          raise ValueError("sing-box archive does not contain a regular executable file")
+                      with archive.extractfile(member) as source, binary.open("wb") as destination:
+                          shutil.copyfileobj(source, destination)
+                  binary.chmod(0o755)
+                  subprocess.run([str(binary), "version"], check=True)
+                  binary.replace("sing-box-bin")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  output.write(f"version={version}\n")
+          except (OSError, ValueError, KeyError, EOFError, tarfile.TarError, subprocess.CalledProcessError) as error:
+              print(f"::error title=Download sing-box ({track})::{error}")
+              raise SystemExit(1)
 
       - name: Render configs from sb.sh templates
         run: |
