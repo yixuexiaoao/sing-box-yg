@@ -11,6 +11,14 @@ REL="$T/rel"; SBCORE_URL="file://$REL"
 # Windows（Git Bash）上的 curl 需要 Windows 路径
 command -v cygpath >/dev/null 2>&1 && SBCORE_URL="file:///$(cygpath -m "$REL")"
 SBCORE_QUIET=-sS
+sbcorehash(){
+    local archive="$REL/v$1/sing-box-$1-linux-$2.tar.gz"
+    if [[ -f $archive && $1 != 1.15.13 ]]; then
+        sha256sum "$archive" | awk '{print $1}'
+    else
+        printf '%064d\n' 0
+    fi
+}
 
 # 手动更新脚本必须在通过下载和语法校验后才覆盖当前版本。
 source <(sed -n '/^sbupdate_script(){/,/^}/p' sb.sh)
@@ -40,23 +48,22 @@ return 0
 }
 
 # 版本号格式
-for v in 1.12.10 1.10.7 1.13.0-rc.1 1.13.0-alpha.12; do t "valid version $v" "$(sbcorevalid "$v" && echo ok)" "ok"; done
+for v in 1.15.10 1.15.0 1.15.0-rc.1 1.15.0-alpha.17; do t "valid version $v" "$(sbcorevalid "$v" && echo ok)" "ok"; done
 for v in '' v1.12.0 1.12 '1.2.3;id' '1.2.3 x' 1.13.0-dev.1 ../1.2.3; do t "invalid version [$v]" "$(sbcorevalid "$v" || echo no)" "no"; done
-for v in 1.4.4 1.4.5-rc.1 1.5.0-beta.1 1.5.0-rc.4; do t "security version rejected $v" "$(sbcorevalid "$v" || echo no)" "no"; done
-for v in 1.4.5 1.5.0-rc.5; do t "security fix accepted $v" "$(sbcorevalid "$v" && echo ok)" "ok"; done
+for v in 1.4.4 1.4.5-rc.1 1.5.0-beta.1 1.5.0-rc.4 1.10.7 1.14.8 1.15.0-alpha.16; do t "security version rejected $v" "$(sbcorevalid "$v" || echo no)" "no"; done
 
 # 最新版本：优先使用主菜单已查询的结果（不访问网络）
-latcore=1.12.10 precore=1.13.0-beta.3
-t "latest from menu cache" "$(sbcorelatest)" "1.12.10"
-t "prerelease from menu cache" "$(sbcorelatest pre)" "1.13.0-beta.3"
+latcore=1.15.10 precore=1.15.0-beta.3
+t "latest from menu cache" "$(sbcorelatest)" "1.15.10"
+t "prerelease from menu cache" "$(sbcorelatest pre)" "1.15.0-beta.3"
 
 # 下载成功 → 返回临时目录中的可执行文件，安装后旧内核保留为 .bak
-mkpkg 1.12.10
-bin=$(sbcorefetch 1.12.10 2>/dev/null); rc=$?
+mkpkg 1.15.10
+bin=$(sbcorefetch 1.15.10 2>/dev/null); rc=$?
 t "fetch ok" "$rc $([[ -x $bin ]] && echo exec)" "0 exec"
 printf '#!/bin/sh\necho "sing-box version 1.11.0"\n' > "$SBCORE_DIR/sing-box"; chmod 755 "$SBCORE_DIR/sing-box"
 sbcoreinstall "$bin"
-t "installed new core" "$("$SBCORE_DIR/sing-box" version)" "sing-box version 1.12.10"
+t "installed new core" "$("$SBCORE_DIR/sing-box" version)" "sing-box version 1.15.10"
 t "old core kept as .bak" "$("$SBCORE_DIR/sing-box.bak" version)" "sing-box version 1.11.0"
 t "temp dir removed after install" "$(ls -A "$SBCORE_DIR" | grep -c '^\.core\.')" "0"
 
@@ -68,12 +75,15 @@ t "missing version message" "$(echo "$out" | grep -c '下载 Sing-box 1.99.0 内
 t "missing version: stdout has no path" "$(sbcorefetch 1.99.0 2>/dev/null)" ""
 
 # 压缩包损坏
-mkpkg 1.12.11 broken
-out=$(sbcorefetch 1.12.11 2>&1 >/dev/null); rc=$?
+mkpkg 1.15.11 broken
+out=$(sbcorefetch 1.15.11 2>&1 >/dev/null); rc=$?
 t "broken archive fails" "$rc $(echo "$out" | grep -c '不完整或已损坏')" "1 1"
+mkpkg 1.15.13
+out=$(sbcorefetch 1.15.13 2>&1 >/dev/null); rc=$?
+t "checksum mismatch fails before using the archive" "$rc $(echo "$out" | grep -c 'SHA-256 不符')" "1 1"
 # 无法在本机运行（架构不符等）
-mkpkg 1.12.12 norun
-out=$(sbcorefetch 1.12.12 2>&1 >/dev/null); rc=$?
+mkpkg 1.15.12 norun
+out=$(sbcorefetch 1.15.12 2>&1 >/dev/null); rc=$?
 t "unrunnable core fails" "$rc $(echo "$out" | grep -c '无法在本机运行')" "1 1"
 # 格式错误的版本号不会拼进下载地址
 out=$(sbcorefetch '1.2.3;id' 2>&1 >/dev/null); rc=$?
@@ -83,7 +93,7 @@ t "current core untouched by failures" "$("$SBCORE_DIR/sing-box" version)" "sing
 
 # 安装流程：后台下载与前台提问同时进行，结果通过文件取回（与 inssb/sbcorewait 相同的方式）
 log="$SBCORE_DIR/.core-download.log"
-( SBCORE_QUIET=-sS sbcorefetch 1.12.10 > "$log.out" 2> "$log" ) &
+( SBCORE_QUIET=-sS sbcorefetch 1.15.10 > "$log.out" 2> "$log" ) &
 wait $!
 t "background fetch writes binary path" "$([[ -x $(cat "$log.out") ]] && echo ok)" "ok"
 rm -rf "$(dirname "$(dirname "$(cat "$log.out")")")" "$log" "$log.out"
@@ -91,8 +101,8 @@ rm -rf "$(dirname "$(dirname "$(cat "$log.out")")")" "$log" "$log.out"
 # 只提取函数（CI 与 sbagent 以外的调用方式）、未设置 SBCORE_URL 时，下载地址仍指向 GitHub
 # （v26.11.14 的 CI 失败：默认地址写在脚本顶层，单独使用函数时地址为空）
 url=$(env -u SBCORE_URL SBCORE_DIR="$SBCORE_DIR" bash -c "source <(sed -n '/^red(){/p;/^sbcorevalid(){/,/^}/p;/^sbcorefetch(){/,/^}/p' sb.sh); cpu=amd64
-  curl(){ while [[ \$# -gt 1 ]]; do shift; done; echo \"\$1\" > '$T/url'; return 22; }; sbcorefetch 1.12.10" >/dev/null 2>&1; cat "$T/url" 2>/dev/null)
-t "default download URL without top-level vars" "$url" "https://github.com/SagerNet/sing-box/releases/download/v1.12.10/sing-box-1.12.10-linux-amd64.tar.gz"
+  sbcorehash(){ printf '%064d\\n' 0; }; curl(){ while [[ \$# -gt 1 ]]; do shift; done; echo \"\$1\" > '$T/url'; return 22; }; sbcorefetch 1.15.10" >/dev/null 2>&1; cat "$T/url" 2>/dev/null)
+t "default download URL without top-level vars" "$url" "https://github.com/SagerNet/sing-box/releases/download/v1.15.10/sing-box-1.15.10-linux-amd64.tar.gz"
 
 # 主菜单8 升级/切换内核（upsbcroe）：路径替换到临时目录，交互与服务管理用桩函数
 source <(sed -n '/^upsbcroe(){/,/^}/p' sb.sh | sed "s#/etc/s-box#$SBCORE_DIR#g")
@@ -106,18 +116,18 @@ rm -f "$SBCORE_DIR/sing-box.bak"; echo old-config > "$SBCORE_DIR/sb.json"; echo 
   systemctl(){ [[ $1 == is-active ]] || return 0; head -n1 "$T/states"; [[ $(wc -l < "$T/states") -gt 1 ]] && sed -i 1d "$T/states"; return 0; }
   upsbcroe ) > "$T/up.out" 2>&1
 }
-mkpkg 1.12.20
-upgrade 1.12.20 active
-t "menu 8: upgrade replaces core" "$("$SBCORE_DIR/sing-box" version)" "sing-box version 1.12.20"
+mkpkg 1.15.20
+upgrade 1.15.20 active
+t "menu 8: upgrade replaces core" "$("$SBCORE_DIR/sing-box" version)" "sing-box version 1.15.20"
 t "menu 8: old core kept, config from sb11.json" "$("$SBCORE_DIR/sing-box.bak" version) $(cat "$SBCORE_DIR/sb.json")" "sing-box version 1.11.0 new-config"
 t "menu 8: success message" "$(grep -c '成功升级/切换' "$T/up.out")" "1"
-mkpkg 1.12.21 badcheck
-upgrade 1.12.21 active
+mkpkg 1.15.21 badcheck
+upgrade 1.15.21 active
 t "menu 8: incompatible config -> core and config untouched" "$("$SBCORE_DIR/sing-box" version) $(cat "$SBCORE_DIR/sb.json") $(wc -l < "$T/restarts" | tr -d ' ')" "sing-box version 1.11.0 old-config 0"
 t "menu 8: incompatible message" "$(grep -c '不兼容' "$T/up.out")" "1"
-upgrade 1.12.20 failed
+upgrade 1.15.20 failed
 t "menu 8: start failure -> old core and config restored" "$("$SBCORE_DIR/sing-box" version) $(cat "$SBCORE_DIR/sb.json") $(wc -l < "$T/restarts" | tr -d ' ')" "sing-box version 1.11.0 old-config 2"
-upgrade 1.12.20 "active active activating"
+upgrade 1.15.20 "active active activating"
 t "menu 8: active then crash-looping -> rolled back" "$("$SBCORE_DIR/sing-box" version) $(grep -c '启动失败，已恢复' "$T/up.out")" "sing-box version 1.11.0 1"
 upgrade 1.99.9 active
 t "menu 8: missing version -> untouched" "$("$SBCORE_DIR/sing-box" version) $(grep -c '未做任何改动' "$T/up.out")" "sing-box version 1.11.0 1"
