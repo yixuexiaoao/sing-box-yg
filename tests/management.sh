@@ -18,6 +18,28 @@ check 'independent read subscription retained' "$([[ -e $fixture/sing_box_gitlab
 printf '%s\n' push-token > "$fixture/gitlabreadtoken.txt"
 gitlabsafe
 check 'same read and push token disables subscription' "$([[ -e $fixture/sing_box_gitlab.txt ]] && echo present || echo absent)" absent
+# 安装 WARP：使用合成输入，自动注册用桩函数，IPv6 与 Reserved 执行真实校验。
+source <(sed -n '/^sbwarp_reserved(){/,/^}/p;/^sbwarpprompt(){/,/^}/p' sb.sh)
+readp(){ IFS= read -r "$2"; }
+red(){ printf '%s\n' "$1"; }
+yellow(){ printf '%s\n' "$1"; }
+green(){ printf '%s\n' "$1"; }
+fixture_key=$(printf '%043d=' 0)
+warp_attempts=0
+warpwg(){
+warp_attempts=$((warp_attempts + 1))
+[[ ${WARP_TEST_AUTO:-fail} == ok ]] || return 1
+pvk=$fixture_key; v6='2001:db8::1'; res='[3,2,1]'
+}
+WARP_TEST_AUTO=ok sbwarpprompt <<< '' > "$fixture/warp-output" 2>&1
+check 'WARP installation defaults to registering a local account' "$? $warp_attempts $v6 $res" '0 1 2001:db8::1 [3,2,1]'
+sbwarpprompt <<< "$(printf '%s\n' 2 invalid "$fixture_key" ':::1' '2001:0db8::2/128' '256,1,2' '[1, 2, 3]')" > "$fixture/warp-output" 2>&1
+check 'manual WARP installation retries invalid fields and skips registration' "$? $warp_attempts $v6 $res" '0 1 2001:db8::2 [1,2,3]'
+check 'manual WARP key is saved without logging it' "$([[ $pvk == "$fixture_key" ]] && ! grep -Fq -- "$fixture_key" "$fixture/warp-output" && echo ok)" ok
+sbwarpprompt <<< "$(printf '%s\n' 1 2 "$fixture_key" '2001:db8::3')"$'\n' > "$fixture/warp-output" 2>&1
+check 'failed automatic registration permits manual input with default Reserved' "$? $warp_attempts $v6 $res" '0 2 2001:db8::3 [0,0,0]'
+sbwarpprompt <<< '0' > "$fixture/warp-output" 2>&1
+check 'cancelling the WARP step preserves prior values' "$? $warp_attempts $v6 $res" '1 2 2001:db8::3 [0,0,0]'
 jq(){
 case "$*" in
  *'-ce'*) printf '%s\n' '{"fixture":true}' ;;

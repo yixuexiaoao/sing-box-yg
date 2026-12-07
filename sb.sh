@@ -2994,8 +2994,8 @@ echo "$public_key" > /etc/s-box/public.key
 short_id=$(/etc/s-box/sing-box generate rand --hex 4)
 sbgeodb
 red "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
-green "五、自动生成warp-wireguard出站账户"
-warpwg || return 1
+green "五、配置 WARP WireGuard 出站账户"
+sbwarpprompt || return 1
 inssbjsonser
 sbservice
 sbactive
@@ -3932,6 +3932,60 @@ yellow "可以在网页上输入订阅链接查看配置内容，如果无配置
 echo
 }
 
+sbwarp_reserved(){
+local value=$1
+[[ $value == \[* ]] || value="[$value]"
+jq -ces 'select(length == 1) | .[0] |
+    select(type == "array" and length == 3 and all(.[]; type == "number" and floor == . and . >= 0 and . < 256))' \
+    <<< "$value" 2>/dev/null
+}
+
+sbwarpprompt(){
+local choice input key address reserved
+while :; do
+    yellow "1：自动注册本机 WARP 账户（回车默认）"
+    yellow "2：手动输入已有 WARP 账户"
+    yellow "0：取消安装"
+    readp "请选择【0-2】：" choice || return 1
+    case $choice in
+        ''|1)
+            warpwg && return 0
+            yellow "自动注册失败，可以选择手动配置。"
+            ;;
+        2) break ;;
+        0) return 1 ;;
+        *) yellow "请输入 0、1 或 2。" ;;
+    esac
+done
+
+while :; do
+    printf '%s' '输入 WARP WireGuard 私钥（输入内容隐藏）：' >&2
+    IFS= read -rs key || { printf '\n' >&2; return 1; }
+    printf '\n' >&2
+    key=${key%$'\r'}
+    [[ $key =~ ^[A-Za-z0-9+/]{43}=$ ]] && break
+    red "请输入 44 字符的 Base64 WireGuard 私钥。"
+done
+while :; do
+    readp "输入这个 WARP 账户的 IPv6 地址（可带 /128）：" input || return 1
+    input=${input%/128}
+    if [[ $input =~ ^[0-9A-Fa-f:.]+$ ]] &&
+        address=$(python3 -c 'from ipaddress import IPv6Address; import sys; print(IPv6Address(sys.argv[1]))' "$input" 2>/dev/null); then
+        break
+    fi
+    red "请输入有效的 WARP IPv6 地址。"
+done
+while :; do
+    readp "输入 Reserved（例如 1,2,3；账户没有该值时直接回车）：" input || return 1
+    reserved=$(sbwarp_reserved "${input:-0,0,0}") && break
+    red "Reserved 必须是三个 0 到 255 的整数。"
+done
+pvk=$key
+v6=$address
+res=$reserved
+green "已录入本机 WARP 账户参数。"
+}
+
 warpwg(){
 warpcode(){
 reg(){
@@ -3974,9 +4028,8 @@ new_key=$(printf '%s\n' "$output" | sed -n 4p | awk '{print $2}' | tr -d ' "' | 
 new_v6=$(printf '%s\n' "$output" | sed -n 7p | awk '{print $2}' | tr -d ' "')
 new_reserved=$(printf '%s\n' "$output" | sed -n 1p | awk -F":" '{print $NF}' | tr -d ' ' | sed 's/.$//')
 if ! [[ $new_key =~ ^[A-Za-z0-9+/]{43}=$ && $new_v6 =~ ^[0-9A-Fa-f:]+$ && $new_v6 == *:* ]] ||
-    ! jq -e 'type == "array" and length == 3 and all(.[]; type == "number" and floor == . and . >= 0 and . < 256)' \
-        <<< "$new_reserved" >/dev/null 2>&1; then
-    red "无法注册新的 WARP 账户，此操作已停止。" >&2
+    ! new_reserved=$(sbwarp_reserved "$new_reserved"); then
+    red "无法注册新的 WARP 账户。" >&2
     return 1
 fi
 pvk=$new_key
