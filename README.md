@@ -109,7 +109,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/yixuexiaoao/sing-box-yg/main/s
    * 2：**一次输入全部端口**：提示需要输入几个及各自的协议与 TCP/UDP，按 `Vless Vmess Hy2 Tuic Anytls` 顺序用空格分隔，如 `20001 8080 20003 20004 20005`；某项填 `0` 或少填的自动随机并标注；逐项检查格式、占用与重复；确认后使用，可重新输入
    * 3：逐个协议输入（显示进度与 TCP/UDP）
    * 端口确认后可一键在本机防火墙（ufw/firewalld/iptables，含IPv6）放行，并列出需在商家安全组放行的端口；协议端口之间、与API端口不会重复
-5. 自动生成 UUID、Reality 密钥、WARP 账户并启动
+5. 生成 UUID 和 Reality 密钥，选择自动注册 WARP（回车默认）或手动录入已有账户的 WireGuard 私钥、IPv6 和 Reserved，校验后启动。手动输入的私钥不会回显。
 6. **完成后只列出全部节点链接、聚合节点与 API 对接信息**（不再刷屏显示二维码）；节点二维码、Mihomo/Sing-box 客户端配置在 **主菜单 9** 查看
 
 #### 菜单功能
