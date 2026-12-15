@@ -213,7 +213,7 @@ jobs:
           sudo sed -i '1i// sbagent core compatibility fixture' /etc/s-box/sb.json
           active_config=$(sudo sha256sum /etc/s-box/sb.json)
           cur=$(sudo /etc/s-box/sing-box version | awk '/version/{print $NF}')
-          target=1.15.0-alpha.17
+          target=1.15.0-beta.1
           echo "core: $cur -> $target"
           sudo python3 tests/api_client.py coreupgrade "{\"version\":\"$target\"}"
           got=$(sudo /etc/s-box/sing-box version | awk '/version/{print $NF}')

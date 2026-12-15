@@ -214,6 +214,19 @@ check(A.set_traffic(True)["enabled"], "managed Clash can coexist with the 1.14 c
 with_clash = A.read(active_config)
 clash_cfg = A.load_sbjson()
 core_apis = A.status()["core_apis"]
+features = A.core_features({"endpoints": [{"type": "ikev2-client", "password": "private"},
+    {"type": "ikev2-server"}, {"type": "masque-client", "address": ["192.0.2.1/32"]},
+    {"type": "masque-client"}, {"type": "tailscale"}, None], "dns": {"servers": [{"type": "ikev2"}]}})
+check(features == {"ikev2-client": 1, "ikev2-server": 1, "ikev2-dns": 1, "tailscale": 1,
+                   "masque-client": 2, "masque-static": 1}, "1.15 feature counts omit credentials and addresses")
+saved_get = A.http_get
+try:
+    A.http_get = lambda *args: '{"versions":["1.14.9","1.15.0-alpha.18"]}'
+    check(set(A.core_versions().values()) == {"1.15.0-beta.1"}, "stale index recommends beta")
+    A.http_get = lambda *args: '{"versions":["1.15.0","1.16.0-beta.2"]}'
+    check(A.core_versions() == {"latest": "1.15.0", "prerelease": "1.16.0-beta.2"}, "stable preferred")
+finally:
+    A.http_get = saved_get
 check(with_clash.count("\n") == modern.count("\n") and clash_cfg["services"] == modern_cfg["services"] and
       clash_cfg["experimental"]["cache_file"] == modern_cfg["experimental"]["cache_file"],
       "traffic switch preserves line layout, custom cache and native API")

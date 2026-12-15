@@ -1,7 +1,7 @@
 #!/bin/bash
 # Sing-box 内核下载/校验/替换测试：从 sb.sh 提取真实函数，用本地假压缩包（file://）代替 GitHub（bash tests/core.sh）
 cd "$(dirname "$0")/.." || exit 1
-source <(sed -n '/^yellow(){/p;/^blue(){/p;/^red(){/p;/^green(){/p' sb.sh; sed -n '/^sbcorevalid(){/,/^}/p;/^sbcorelatest(){/,/^}/p;/^sbcorefetch(){/,/^}/p;/^sbcoreinstall(){/,/^}/p;/^warpcheck(){/,/^}/p' sb.sh)
+source <(sed -n '/^yellow(){/p;/^blue(){/p;/^red(){/p;/^green(){/p' sb.sh; sed -n '/^sbcoreconfig(){/,/^}/p;/^sbcorevalid(){/,/^}/p;/^sbcorelatest(){/,/^}/p;/^sbcorefetch(){/,/^}/p;/^sbcoreinstall(){/,/^}/p;/^warpcheck(){/,/^}/p' sb.sh)
 export LANG=en_US.UTF-8
 fails=0; t(){ if [[ "$2" == "$3" ]]; then echo "PASS $1"; else echo "FAIL $1: got [$2] want [$3]"; fails=$((fails+1)); fi; }
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
@@ -53,6 +53,9 @@ for v in '' v1.12.0 1.12 '1.2.3;id' '1.2.3 x' 1.13.0-dev.1 ../1.2.3; do t "inval
 for v in 1.4.4 1.4.5-rc.1 1.5.0-beta.1 1.5.0-rc.4 1.10.7 1.14.8 1.15.0-alpha.16; do t "security version rejected $v" "$(sbcorevalid "$v" || echo no)" "no"; done
 
 # 最新版本：优先使用主菜单已查询的结果（不访问网络）
+t "modern core retains active config" "$(sbcoreconfig 1.14)" "$SBCORE_DIR/sb.json"
+t "legacy core migrates" "$(sbcoreconfig 1.10)" "$SBCORE_DIR/sb11.json"
+t "recommended beta" "$(latcore=1.14.9; curl(){ :; }; lapre(){ :; }; sbcorelatest)" "1.15.0-beta.1"
 latcore=1.15.10 precore=1.15.0-beta.3
 t "latest from menu cache" "$(sbcorelatest)" "1.15.10"
 t "prerelease from menu cache" "$(sbcorelatest pre)" "1.15.0-beta.3"

@@ -407,7 +407,9 @@ v=$latcore
 sbcorevalid "$v" || v=$(curl -fsSLI -o /dev/null -w '%{url_effective}' --max-time 10 https://github.com/SagerNet/sing-box/releases/latest 2>/dev/null | sed -n 's#.*/tag/v##p')
 sbcorevalid "$v" || { lapre; v=$latcore; }
 fi
-sbcorevalid "$v" || v=1.15.0-alpha.17
+if ! sbcorevalid "$v" || [[ $v == 1.15.0-alpha.* || $v == 1.15.0-beta.0 ]]; then
+v=1.15.0-beta.1
+fi
 printf '%s\n' "$v"
 }
 
@@ -456,8 +458,11 @@ sbcoreinstall(){
 local bin=$1 dir
 : "${SBCORE_DIR:=/etc/s-box}" "${SBCORE_URL:=https://github.com/SagerNet/sing-box/releases/download}"
 dir=${bin%/*}; dir=${dir%/*}
-[[ -f $SBCORE_DIR/sing-box ]] && cp -f "$SBCORE_DIR/sing-box" "$SBCORE_DIR/sing-box.bak"
-cp -f "$bin" "$SBCORE_DIR/sing-box.new" && chown root:root "$SBCORE_DIR/sing-box.new" 2>/dev/null
+if [[ -f $SBCORE_DIR/sing-box ]]; then
+cp -f "$SBCORE_DIR/sing-box" "$SBCORE_DIR/sing-box.bak" || return 1
+fi
+cp -f "$bin" "$SBCORE_DIR/sing-box.new" || return 1
+chown root:root "$SBCORE_DIR/sing-box.new" 2>/dev/null
 chmod 755 "$SBCORE_DIR/sing-box.new" && mv -f "$SBCORE_DIR/sing-box.new" "$SBCORE_DIR/sing-box"
 local rc=$?
 rm -rf "$dir"
@@ -4638,6 +4643,16 @@ fi
 inscore=$(/etc/s-box/sing-box version 2>/dev/null | awk '/version/{print $NF}')
 }
 
+# 仅从 1.10 迁移时使用现代模板，其他升级保留用户的活动配置。
+sbcoreconfig(){
+local dir=${SBCORE_DIR:-/etc/s-box}
+if [[ $1 == 1.10 ]]; then
+printf '%s/sb11.json\n' "$dir"
+else
+printf '%s/sb.json\n' "$dir"
+fi
+}
+
 upsbcroe(){
 sbactive
 lapre
@@ -4661,21 +4676,26 @@ fi
 upcore=${upcore#v}
 if sbcorevalid "$upcore"; then
 green "开始下载并更新Sing-box内核 $upcore ……请稍等"
-local bin num oldnh
+local bin config oldnh
 bin=$(sbcorefetch "$upcore") || { yellow "当前内核未做任何改动"; sleep 2; upsbcroe; return; }
-[[ $upcore == 1.10.* ]] && num=10 || num=11
+config=$(sbcoreconfig "$sbnh")
 # 新内核不兼容当前配置时不替换（原先直接替换，sing-box 无法启动）
-if ! (cd /root 2>/dev/null; "$bin" check -c /etc/s-box/sb${num}.json) >/dev/null 2>&1; then
+if ! (cd /root 2>/dev/null; "$bin" check -c "$config") >/dev/null 2>&1; then
 rm -rf "${bin%/*/*}"
 red "Sing-box $upcore 与当前配置不兼容（sing-box check 失败），当前内核未做任何改动" && sleep 2 && upsbcroe; return
 fi
 oldnh=$sbnh
-cp -f /etc/s-box/sb.json /etc/s-box/sb.json.bak 2>/dev/null
+cp -f /etc/s-box/sb.json /etc/s-box/sb.json.bak || { red "配置备份失败，已取消换核"; return 1; }
 sbcoreinstall "$bin" || { red "替换内核失败，当前内核未做任何改动" && upsbcroe; return; }
 sbnh=$(/etc/s-box/sing-box version 2>/dev/null | awk '/version/{print $NF}' 2>/dev/null | cut -d '.' -f 1,2)
 sbgeodb fg
-rm -rf /etc/s-box/sb.json
-cp /etc/s-box/sb${num}.json /etc/s-box/sb.json
+if [[ $oldnh == 1.10 ]] && ! cp "$config" /etc/s-box/sb.json; then
+mv -f /etc/s-box/sing-box.bak /etc/s-box/sing-box
+mv -f /etc/s-box/sb.json.bak /etc/s-box/sb.json
+sbnh=$oldnh
+red "配置迁移失败，已取消换核"
+return 1
+fi
 restartsb
 # 新内核启动失败：恢复旧内核与配置。需连续5秒都在运行（启动后立即崩溃时，systemd 会短暂显示 active 后进入自动重启）
 local i ok=1
@@ -4686,6 +4706,7 @@ mv -f /etc/s-box/sing-box.bak /etc/s-box/sing-box
 sbnh=$oldnh
 restartsb
 red "Sing-box $upcore 启动失败，已恢复为原内核 $(/etc/s-box/sing-box version 2>/dev/null | awk '/version/{print $NF}')" && sbdiag && sleep 3 && sb
+return 1
 fi
 rm -f /etc/s-box/sb.json.bak
 sbshare > /dev/null 2>&1

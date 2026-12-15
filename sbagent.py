@@ -46,7 +46,7 @@ try:
 except ImportError:  # 极少数精简系统的 python3 不带 sqlite3，流量统计不可用
     sqlite3 = None
 
-VERSION = "1.5.2"
+VERSION = "1.5.3"
 START_TS = time.time()  # 进程启动时间：重启后拒绝启动前签发的请求（内存中的 nonce 表已清空，防止重放）
 UPDATE_BASE = os.environ.get("SB_UPDATE_BASE", "https://raw.githubusercontent.com/yixuexiaoao/sing-box-yg/main")
 SB_SCRIPT = os.environ.get("SB_SCRIPT", "/usr/bin/sb")
@@ -2205,6 +2205,7 @@ def do_upgrade(p=None):
 # 重启后 sing-box 不能稳定运行则恢复旧内核与配置。
 CORE_RELEASE = os.environ.get("SB_CORE_RELEASE", "https://github.com/SagerNet/sing-box/releases/download")
 CORE_MIN_VERSION = "1.15.0-alpha.17"
+CORE_RECOMMENDED = "1.15.0-beta.1"
 CORE_MIN_DIGESTS = {
     "amd64": "dfe082f0966eb185aa96c6a1ad4810a16d58483597c1bc80f181d47a6b019061",
     "arm64": "974c5535153c4d590ab093189a00a6928459cd48f1c1bebaee774f93885af883",
@@ -2249,8 +2250,8 @@ def core_versions():
             vers = []
     vers = sorted({v for v in vers if core_version_allowed(v)}, key=ver_key, reverse=True)
     stable = [v for v in vers if "-" not in v]
-    prerelease = next((v for v in vers if "-" in v), CORE_MIN_VERSION)
-    return {"latest": stable[0] if stable else CORE_MIN_VERSION, "prerelease": prerelease}
+    prerelease = next((v for v in vers if "-" in v and ver_key(v) >= ver_key(CORE_RECOMMENDED)), CORE_RECOMMENDED)
+    return {"latest": stable[0] if stable else CORE_RECOMMENDED, "prerelease": prerelease}
 
 
 def core_digest(version, cpu, asset):
@@ -2401,6 +2402,18 @@ def sb_version():
     return _VER_CACHE["ver"]
 
 
+def core_features(cfg):
+    """只返回配置计数，不传送身份、地址、端点标签或凭据。"""
+    endpoints = [e for e in cfg.get("endpoints") or [] if isinstance(e, dict)]
+    dns = cfg.get("dns")
+    servers = dns.get("servers") if isinstance(dns, dict) else []
+    counts = {kind: sum(e.get("type") == kind for e in endpoints)
+              for kind in ("ikev2-client", "ikev2-server", "masque-client", "tailscale")}
+    counts["ikev2-dns"] = sum(isinstance(s, dict) and s.get("type") == "ikev2" for s in servers or [])
+    counts["masque-static"] = sum(e.get("type") == "masque-client" and bool(e.get("address")) for e in endpoints)
+    return counts
+
+
 def status(_p=None):
     cfg = load_sbjson()
     inbounds = [{"type": i.get("type"), "name": PROTO_NAMES.get(i.get("type"), i.get("type")),
@@ -2432,6 +2445,7 @@ def status(_p=None):
         "inbounds": inbounds, "argo": argo, "log": log_info(), "last_reset": last_reset(),
         "schedule": cron_get("sbagent.py reset --cron"), "leak": leak_conf(), "time": fmt_ts(time.time()),
         "traffic": traffic_info(cfg), "api": api_public(),
+        "core_features": core_features(cfg),
         "core_apis": {"clash_configured": isinstance(configured_clash(cfg), dict),
                       "native_configured": any(isinstance(s, dict) and s.get("type") == "api"
                                                for s in (cfg.get("services") or []))},
