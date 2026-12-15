@@ -37,6 +37,7 @@ jobs:
           CORE_TRACK: ${{ matrix.core }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          import hashlib
           import json
           import os
           import re
@@ -88,6 +89,15 @@ jobs:
                   asset = f"sing-box-{version}-linux-amd64"
                   package = work / "sing-box.tar.gz"
                   download(f"https://github.com/SagerNet/sing-box/releases/download/{tag}/{asset}.tar.gz", package)
+                  if track in ("latest", "prerelease"):
+                      digests = {item["name"]: item.get("digest") for item in release["assets"]
+                                 if item.get("state") == "uploaded"}
+                      for arch in ("amd64", "arm64", "armv7"):
+                          name = f"sing-box-{version}-linux-{arch}.tar.gz"
+                          print(name, digests.get(name), flush=True)
+                      if release.get("immutable") is not True or digests.get(asset + ".tar.gz") != (
+                              "sha256:" + hashlib.sha256(package.read_bytes()).hexdigest()):
+                          raise ValueError("release is mutable or archive digest mismatch")
                   binary = work / "sing-box-bin"
                   with tarfile.open(package, "r:gz") as archive:
                       member = archive.getmember(f"{asset}/sing-box")
