@@ -2206,6 +2206,11 @@ def do_upgrade(p=None):
 CORE_RELEASE = os.environ.get("SB_CORE_RELEASE", "https://github.com/SagerNet/sing-box/releases/download")
 CORE_MIN_VERSION = "1.15.0-alpha.17"
 CORE_RECOMMENDED = "1.15.0-beta.1"
+CORE_RECOMMENDED_DIGESTS = {
+    "amd64": "de79d0b54d1e633072b97500d914ee22917cbe5cd328b01a1d2a74dc6cc1d686",
+    "arm64": "272396291a0341e97e93fb76e54ed184f4160b3f428f84828410c3fbfd918257",
+    "armv7": "db4b84688cc0b4eb8d5f52757acab1cd2c73f8d69683ab85b744afdb5e2f17b7",
+}
 CORE_MIN_DIGESTS = {
     "amd64": "dfe082f0966eb185aa96c6a1ad4810a16d58483597c1bc80f181d47a6b019061",
     "arm64": "974c5535153c4d590ab093189a00a6928459cd48f1c1bebaee774f93885af883",
@@ -2255,6 +2260,8 @@ def core_versions():
 
 
 def core_digest(version, cpu, asset):
+    if version == CORE_RECOMMENDED:
+        return CORE_RECOMMENDED_DIGESTS[cpu]
     if version == CORE_MIN_VERSION:
         return CORE_MIN_DIGESTS[cpu]
     url = "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v" + version

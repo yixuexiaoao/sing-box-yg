@@ -416,6 +416,13 @@ printf '%s\n' "$v"
 # 固定版本的摘要来自 SagerNet 发布资产。其他版本只接受官方不可变发布中的摘要。
 sbcorehash(){
 local ver=$1 arch=$2 asset="sing-box-$1-linux-$2.tar.gz"
+if [[ $ver == 1.15.0-beta.1 ]]; then
+    case $arch in
+        amd64) echo de79d0b54d1e633072b97500d914ee22917cbe5cd328b01a1d2a74dc6cc1d686; return;;
+        arm64) echo 272396291a0341e97e93fb76e54ed184f4160b3f428f84828410c3fbfd918257; return;;
+        armv7) echo db4b84688cc0b4eb8d5f52757acab1cd2c73f8d69683ab85b744afdb5e2f17b7; return;;
+    esac
+fi
 if [[ $ver == 1.15.0-alpha.17 ]]; then
     case $arch in
         amd64) echo dfe082f0966eb185aa96c6a1ad4810a16d58483597c1bc80f181d47a6b019061; return;;

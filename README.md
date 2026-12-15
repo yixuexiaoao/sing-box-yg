@@ -1,6 +1,11 @@
 ### 一、Sing-box-yg精装桶一键五协议共存脚本（VPS专用）
 
 [维护手册与更新排查](MAINTENANCE.md)
+
+> **v26.12.15** 推荐 [sing-box 1.15.0-beta.1](https://github.com/SagerNet/sing-box/releases/tag/v1.15.0-beta.1)（预发布版）。菜单 7 更新脚本和 agent，菜单 8 单独换核。同系列换核保留活动配置，建议手动配置前备份 `/etc/s-box/sb.json`。其他重建配置的菜单仍可能从模板生成文件。
+>
+> Worker 1.8.0 搭配 sbagent 1.5.3 可查看已配置的 IKEv2 客户端、服务端、DNS、MASQUE 客户端和静态地址计数，以及 Tailscale 端点数量。计数不代表连接状态。请按上游文档自行配置认证和路由，面板不下发密钥或开启监听。
+
 ### 二、Serv00/Hostuno-sb-yg多平台一键三协议共存脚本（Serv00/Hostuno专用）
 
 > Serv00/Hostuno 新装暂缓，等待可核验的修补版 FreeBSD 附件。VPS 内核安装和升级要求至少为 `1.15.0-alpha.17`。见 [组件安全更新](SECURITY.md#2026-12-07-组件安全更新)。
