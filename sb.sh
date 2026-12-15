@@ -388,27 +388,24 @@ fi
 # 升级时下载失败或文件损坏，旧内核仍在原位，于是仍提示「成功升级」。现在下载到临时目录，解压并实际运行 `version` 校验后才替换
 # 下载地址与安装目录（测试时可用 SBCORE_URL/SBCORE_DIR 覆盖）：在每个函数内取默认值，不依赖脚本顶层的赋值
 sbcorevalid(){
-[[ $1 =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(-(alpha|beta|rc)\.([0-9]{1,3}))?$ ]] || return 1
-local major=$((10#${BASH_REMATCH[1]})) minor=$((10#${BASH_REMATCH[2]})) patch=$((10#${BASH_REMATCH[3]}))
-local stage=${BASH_REMATCH[5]} serial=${BASH_REMATCH[6]:-0}
-# 1.15.0-alpha.17 的依赖已修补 CVE-2026-78663、CVE-2026-116591 和 CVE-2026-34986。
-((major > 1 || (major == 1 && (minor > 15 || (minor == 15 && patch > 0))))) && return 0
-((major == 1 && minor == 15)) || return 1
-[[ $stage != alpha ]] || ((10#$serial >= 17))
+[[ $1 =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(-(alpha|beta|rc)\.([0-9]{1,3}))?$ ]]
 }
 # 最新正式版（$1=pre 为测试版）：优先用主菜单已查询到的结果，其次 GitHub 跳转地址，最后 jsDelivr
 sbcorelatest(){
 local v
 if [[ $1 == pre ]]; then
 v=$precore
-sbcorevalid "$v" || { lapre; v=$precore; }
+if ! sbcorevalid "$v" || [[ $v != *-* ]]; then lapre; v=$precore; fi
+if ! sbcorevalid "$v" || [[ $v != *-* ]]; then v=1.15.0-beta.1; fi
+v=$(printf '%s\n' "$v" 1.15.0-beta.1 | sort -V | tail -n1)
 else
 v=$latcore
-sbcorevalid "$v" || v=$(curl -fsSLI -o /dev/null -w '%{url_effective}' --max-time 10 https://github.com/SagerNet/sing-box/releases/latest 2>/dev/null | sed -n 's#.*/tag/v##p')
-sbcorevalid "$v" || { lapre; v=$latcore; }
+if ! sbcorevalid "$v" || [[ $v == *-* ]]; then
+v=$(curl -fsSLI -o /dev/null -w '%{url_effective}' --max-time 10 https://github.com/SagerNet/sing-box/releases/latest 2>/dev/null | sed -n 's#.*/tag/v##p')
 fi
-if ! sbcorevalid "$v" || [[ $v == 1.15.0-alpha.* || $v == 1.15.0-beta.0 ]]; then
-v=1.15.0-beta.1
+if ! sbcorevalid "$v" || [[ $v == *-* ]]; then lapre; v=$latcore; fi
+if ! sbcorevalid "$v" || [[ $v == *-* ]]; then v=1.14.9; fi
+v=$(printf '%s\n' "$v" 1.14.9 | sort -V | tail -n1)
 fi
 printf '%s\n' "$v"
 }
@@ -416,6 +413,13 @@ printf '%s\n' "$v"
 # 固定版本的摘要来自 SagerNet 发布资产。其他版本只接受官方不可变发布中的摘要。
 sbcorehash(){
 local ver=$1 arch=$2 asset="sing-box-$1-linux-$2.tar.gz"
+if [[ $ver == 1.14.9 ]]; then
+    case $arch in
+        amd64) echo 24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33; return;;
+        arm64) echo 4b5430e10694163a03abe0781213a4e1d9120394c21b65edcd6337d1b3a0d505; return;;
+        armv7) echo 10c9e594182f92185281fd7c860d50541ccbff7c2b95bfb141e7c006ab8a3cba; return;;
+    esac
+fi
 if [[ $ver == 1.15.0-beta.1 ]]; then
     case $arch in
         amd64) echo de79d0b54d1e633072b97500d914ee22917cbe5cd328b01a1d2a74dc6cc1d686; return;;
@@ -440,7 +444,7 @@ curl -fsSL --retry 2 --max-time 20 "https://api.github.com/repos/SagerNet/sing-b
 sbcorefetch(){
 local ver=$1 name d digest
 : "${SBCORE_DIR:=/etc/s-box}" "${SBCORE_URL:=https://github.com/SagerNet/sing-box/releases/download}"
-sbcorevalid "$ver" || { red "内核版本号格式错误或低于安全版本 1.15.0-alpha.17：$ver" >&2; return 1; }
+sbcorevalid "$ver" || { red "内核版本号格式错误：$ver" >&2; return 1; }
 digest=$(sbcorehash "$ver" "$cpu") && [[ $digest =~ ^[0-9a-f]{64}$ ]] ||
     { red "无法取得 Sing-box $ver 官方发布的 SHA-256" >&2; return 1; }
 name="sing-box-$ver-linux-$cpu"
@@ -479,7 +483,7 @@ return $rc
 # 安装第一步：选择内核版本并在后台开始下载（下载期间继续设置证书、端口等），sbcorewait 等待完成
 inssb(){
 sbcore=$(sbcorelatest)
-[[ $sbcore == *-* ]] && yellow "正式版尚未达到安全版本要求，将安装已核对的测试版 $sbcore"
+
 # 端口设置需要知道内核系列（1.10 没有 Anytls），由版本号即可确定，不必等下载完成
 sbnh=$(echo "$sbcore" | cut -d '.' -f 1,2)
 : "${SBCORE_DIR:=/etc/s-box}" "${SBCORE_URL:=https://github.com/SagerNet/sing-box/releases/download}"
@@ -4640,23 +4644,25 @@ else
 json=$(curl -Ls --max-time 3 https://data.jsdelivr.com/v1/package/gh/SagerNet/sing-box)
 fi
 if echo "$json"|grep -q '"versions"'; then
-latcore=$(echo "$json"|grep -Eo '"[0-9.]+",'|head -n1|tr -d '",')
+latcore=$(echo "$json"|grep -Eo '"[0-9.]+"'|head -n1|tr -d '",')
 precore=$(echo "$json"|grep -Eo '"[0-9.]*-[^"]*"'|head -n1|tr -d '",')
 else
 page=$(curl -Ls --max-time 3 https://github.com/SagerNet/sing-box/releases)
-latcore=$(echo "$page"|grep -oE 'tag/v[0-9.]+'|head -n1|cut -d'v' -f2)
+latcore=$(echo "$page"|grep -oE 'tag/v[0-9]+\.[0-9]+\.[0-9]+"'|tr -d '"'|head -n1|cut -d'v' -f2)
 precore=$(echo "$page"|grep -oE '/tag/v[0-9.]+-[^"]+'|head -n1|cut -d'v' -f2)
 fi
 inscore=$(/etc/s-box/sing-box version 2>/dev/null | awk '/version/{print $NF}')
 }
 
-# 仅从 1.10 迁移时使用现代模板，其他升级保留用户的活动配置。
+# 仅跨越 1.10 边界时切换配置模板。
 sbcoreconfig(){
 local dir=${SBCORE_DIR:-/etc/s-box}
-if [[ $1 == 1.10 ]]; then
-printf '%s/sb11.json\n' "$dir"
+if [[ $1 == 1.10 && $2 != 1.10.* ]]; then
+echo "$dir/sb11.json"
+elif [[ $1 != 1.10 && $2 == 1.10.* ]]; then
+echo "$dir/sb10.json"
 else
-printf '%s/sb.json\n' "$dir"
+echo "$dir/sb.json"
 fi
 }
 
@@ -4664,18 +4670,19 @@ upsbcroe(){
 sbactive
 lapre
 [[ $inscore =~ ^[0-9.]+$ ]] && lat="【已安装v$inscore】" || pre="【已安装v$inscore】"
-green "1：升级到推荐内核（正式版符合安全要求时优先） ${bblue}${lat}${plain}"
-green "2：升级到符合安全要求的测试版 ${bblue}${pre}${plain}"
-green "3：指定内核版本（最低 1.15.0-alpha.17）"
+green "1：最新正式版（默认） ${bblue}${lat}${plain}"
+green "2：最新测试版 ${bblue}${pre}${plain}"
+green "3：指定内核版本"
 green "0：返回上层"
-readp "请选择【0-3】：" menu
+readp "请选择【0-3，回车选正式版】：" menu
+menu=${menu:-1}
 if [ "$menu" = "1" ]; then
 upcore=$(sbcorelatest)
 elif [ "$menu" = "2" ]; then
 upcore=$(sbcorelatest pre)
 elif [ "$menu" = "3" ]; then
 echo
-green "可安装版本需至少为 1.15.0-alpha.17，并有官方发布的 SHA-256。"
+green "可指定正式版或测试版，需有可验证的官方 SHA-256。旧版本可能缺少安全修复。"
 readp "请输入Sing-box版本号：" upcore
 else
 sb
@@ -4684,8 +4691,9 @@ upcore=${upcore#v}
 if sbcorevalid "$upcore"; then
 green "开始下载并更新Sing-box内核 $upcore ……请稍等"
 local bin config oldnh
+if [[ $inscore == *-* && $upcore != *-* ]]; then yellow "将由测试版切换到正式版，测试版专属配置可能不兼容。"; fi
 bin=$(sbcorefetch "$upcore") || { yellow "当前内核未做任何改动"; sleep 2; upsbcroe; return; }
-config=$(sbcoreconfig "$sbnh")
+config=$(sbcoreconfig "$sbnh" "$upcore")
 # 新内核不兼容当前配置时不替换（原先直接替换，sing-box 无法启动）
 if ! (cd /root 2>/dev/null; "$bin" check -c "$config") >/dev/null 2>&1; then
 rm -rf "${bin%/*/*}"
@@ -4696,7 +4704,7 @@ cp -f /etc/s-box/sb.json /etc/s-box/sb.json.bak || { red "配置备份失败，�
 sbcoreinstall "$bin" || { red "替换内核失败，当前内核未做任何改动" && upsbcroe; return; }
 sbnh=$(/etc/s-box/sing-box version 2>/dev/null | awk '/version/{print $NF}' 2>/dev/null | cut -d '.' -f 1,2)
 sbgeodb fg
-if [[ $oldnh == 1.10 ]] && ! cp "$config" /etc/s-box/sb.json; then
+if [[ $config != /etc/s-box/sb.json ]] && ! cp "$config" /etc/s-box/sb.json; then
 mv -f /etc/s-box/sing-box.bak /etc/s-box/sing-box
 mv -f /etc/s-box/sb.json.bak /etc/s-box/sb.json
 sbnh=$oldnh

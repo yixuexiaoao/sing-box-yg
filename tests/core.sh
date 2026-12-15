@@ -50,12 +50,16 @@ return 0
 # 版本号格式
 for v in 1.15.10 1.15.0 1.15.0-rc.1 1.15.0-alpha.17; do t "valid version $v" "$(sbcorevalid "$v" && echo ok)" "ok"; done
 for v in '' v1.12.0 1.12 '1.2.3;id' '1.2.3 x' 1.13.0-dev.1 ../1.2.3; do t "invalid version [$v]" "$(sbcorevalid "$v" || echo no)" "no"; done
-for v in 1.4.4 1.4.5-rc.1 1.5.0-beta.1 1.5.0-rc.4 1.10.7 1.14.8 1.15.0-alpha.16; do t "security version rejected $v" "$(sbcorevalid "$v" || echo no)" "no"; done
+for v in 1.10.7 1.14.8 1.14.9 1.15.0-alpha.16; do t "manual version $v" "$(sbcorevalid "$v" && echo ok)" "ok"; done
 
 # 最新版本：优先使用主菜单已查询的结果（不访问网络）
 t "modern core retains active config" "$(sbcoreconfig 1.14)" "$SBCORE_DIR/sb.json"
 t "legacy core migrates" "$(sbcoreconfig 1.10)" "$SBCORE_DIR/sb11.json"
-t "recommended beta" "$(latcore=1.14.9; curl(){ :; }; lapre(){ :; }; sbcorelatest)" "1.15.0-beta.1"
+t "modern to legacy" "$(sbcoreconfig 1.14 1.10.7)" "$SBCORE_DIR/sb10.json"
+t "legacy to legacy" "$(sbcoreconfig 1.10 1.10.7)" "$SBCORE_DIR/sb.json"
+t "stable fallback never beta" "$(latcore=1.15.0-beta.1; curl(){ :; }; lapre(){ :; }; sbcorelatest)" "1.14.9"
+t "stale stable index" "$(latcore=1.14.8; sbcorelatest)" "1.14.9"
+t "pre fallback never stable" "$(precore=1.14.9; lapre(){ :; }; sbcorelatest pre)" "1.15.0-beta.1"
 latcore=1.15.10 precore=1.15.0-beta.3
 t "latest from menu cache" "$(sbcorelatest)" "1.15.10"
 t "prerelease from menu cache" "$(sbcorelatest pre)" "1.15.0-beta.3"

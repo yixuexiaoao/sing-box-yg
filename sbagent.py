@@ -46,7 +46,7 @@ try:
 except ImportError:  # 极少数精简系统的 python3 不带 sqlite3，流量统计不可用
     sqlite3 = None
 
-VERSION = "1.5.3"
+VERSION = "1.5.4"
 START_TS = time.time()  # 进程启动时间：重启后拒绝启动前签发的请求（内存中的 nonce 表已清空，防止重放）
 UPDATE_BASE = os.environ.get("SB_UPDATE_BASE", "https://raw.githubusercontent.com/yixuexiaoao/sing-box-yg/main")
 SB_SCRIPT = os.environ.get("SB_SCRIPT", "/usr/bin/sb")
@@ -2204,14 +2204,19 @@ def do_upgrade(p=None):
 # 新内核需能运行并报告相同版本、并通过本机配置的 sing-box check，才会替换；替换前备份内核与 sb.json，
 # 重启后 sing-box 不能稳定运行则恢复旧内核与配置。
 CORE_RELEASE = os.environ.get("SB_CORE_RELEASE", "https://github.com/SagerNet/sing-box/releases/download")
-CORE_MIN_VERSION = "1.15.0-alpha.17"
-CORE_RECOMMENDED = "1.15.0-beta.1"
-CORE_RECOMMENDED_DIGESTS = {
+CORE_STABLE = "1.14.9"
+CORE_PRE = "1.15.0-beta.1"
+CORE_STABLE_DIGESTS = {
+    "amd64": "24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33",
+    "arm64": "4b5430e10694163a03abe0781213a4e1d9120394c21b65edcd6337d1b3a0d505",
+    "armv7": "10c9e594182f92185281fd7c860d50541ccbff7c2b95bfb141e7c006ab8a3cba",
+}
+CORE_PRE_DIGESTS = {
     "amd64": "de79d0b54d1e633072b97500d914ee22917cbe5cd328b01a1d2a74dc6cc1d686",
     "arm64": "272396291a0341e97e93fb76e54ed184f4160b3f428f84828410c3fbfd918257",
     "armv7": "db4b84688cc0b4eb8d5f52757acab1cd2c73f8d69683ab85b744afdb5e2f17b7",
 }
-CORE_MIN_DIGESTS = {
+CORE_ALPHA17_DIGESTS = {
     "amd64": "dfe082f0966eb185aa96c6a1ad4810a16d58483597c1bc80f181d47a6b019061",
     "arm64": "974c5535153c4d590ab093189a00a6928459cd48f1c1bebaee774f93885af883",
     "armv7": "f1cec3338088e4fa2275bbc64a5d1aa4e454bbb36ad5db1608bdd9a79a60b6f3",
@@ -2235,13 +2240,11 @@ def ver_key(v):
 
 
 def core_version_allowed(v):
-    if not isinstance(v, str) or not CORE_VERSION_RE.fullmatch(v):
-        return False
-    return ver_key(v) >= ver_key(CORE_MIN_VERSION)
+    return isinstance(v, str) and bool(CORE_VERSION_RE.fullmatch(v))
 
 
 def core_versions():
-    """优先提供符合安全要求的正式版，版本服务失败时仍提供固定修补版本。"""
+    """正式版与测试版独立选择，索引不可用时使用各自已核验的版本。"""
     vers = []
     try:
         vers = json.loads(http_get("https://data.jsdelivr.com/v1/package/gh/SagerNet/sing-box", 2 * 1024 * 1024)).get("versions", [])
@@ -2253,17 +2256,18 @@ def core_versions():
             vers = [r.get("tag_name", "").lstrip("v") for r in rels]
         except (OSError, ValueError, TypeError, AttributeError):
             vers = []
-    vers = sorted({v for v in vers if core_version_allowed(v)}, key=ver_key, reverse=True)
-    stable = [v for v in vers if "-" not in v]
-    prerelease = next((v for v in vers if "-" in v and ver_key(v) >= ver_key(CORE_RECOMMENDED)), CORE_RECOMMENDED)
-    return {"latest": stable[0] if stable else CORE_RECOMMENDED, "prerelease": prerelease}
+    vers = sorted({CORE_STABLE, CORE_PRE} | {v for v in vers if core_version_allowed(v)}, key=ver_key, reverse=True)
+    return {"latest": next(v for v in vers if "-" not in v),
+            "prerelease": next(v for v in vers if "-" in v)}
 
 
 def core_digest(version, cpu, asset):
-    if version == CORE_RECOMMENDED:
-        return CORE_RECOMMENDED_DIGESTS[cpu]
-    if version == CORE_MIN_VERSION:
-        return CORE_MIN_DIGESTS[cpu]
+    if version == CORE_STABLE:
+        return CORE_STABLE_DIGESTS[cpu]
+    if version == CORE_PRE:
+        return CORE_PRE_DIGESTS[cpu]
+    if version == "1.15.0-alpha.17":
+        return CORE_ALPHA17_DIGESTS[cpu]
     url = "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v" + version
     release = json.loads(http_get(url, 4 * 1024 * 1024))
     if isinstance(release, dict) and release.get("immutable") is True and release.get("tag_name") == "v" + version:
@@ -2304,10 +2308,10 @@ def do_core_upgrade(p=None):
     want = str(p.get("version") or "latest").strip()
     if want in ("latest", "prerelease"):
         want = core_versions().get(want) or ""
-    if not CORE_VERSION_RE.fullmatch(want):
-        raise ValueError("内核版本格式错误：%s（例：1.12.10 或 1.13.0-rc.1）" % want)
+    if want.startswith("v"):
+        want = want[1:]
     if not core_version_allowed(want):
-        raise ValueError("内核版本低于安全版本 %s：%s" % (CORE_MIN_VERSION, want))
+        raise ValueError("内核版本格式错误：%s（例：1.14.9 或 1.15.0-beta.1）" % want)
     cpu = core_arch()
     if not cpu:
         raise RuntimeError("不支持的 CPU 架构，无法自动升级内核")

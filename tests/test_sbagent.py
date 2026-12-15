@@ -222,7 +222,9 @@ check(features == {"ikev2-client": 1, "ikev2-server": 1, "ikev2-dns": 1, "tailsc
 saved_get = A.http_get
 try:
     A.http_get = lambda *args: '{"versions":["1.14.9","1.15.0-alpha.18"]}'
-    check(set(A.core_versions().values()) == {"1.15.0-beta.1"}, "stale index recommends beta")
+    check(A.core_versions() == {"latest": "1.14.9", "prerelease": "1.15.0-beta.1"}, "separate stable and beta")
+    A.http_get = lambda *args: '{}'
+    check(A.core_versions() == {"latest": "1.14.9", "prerelease": "1.15.0-beta.1"}, "offline channel defaults")
     A.http_get = lambda *args: '{"versions":["1.15.0","1.16.0-beta.2"]}'
     check(A.core_versions() == {"latest": "1.15.0", "prerelease": "1.16.0-beta.2"}, "stable preferred")
 finally:
@@ -940,12 +942,8 @@ with tempfile.TemporaryDirectory(dir=T) as core_dir:
 
 check(all(A.core_version_allowed(v) for v in ("1.15.0-alpha.17", "1.15.0-beta.1", "1.15.0", "1.15.1")),
       "fixed and later core versions accepted")
-for affected in ("1.4.4", "1.4.5-rc.1", "1.5.0-beta.1", "1.5.0-rc.4", "1.10.7", "1.14.8", "1.15.0-alpha.16"):
-    try:
-        A.do_core_upgrade({"version": affected})
-        check(False, "old core rejected: " + affected)
-    except ValueError as e:
-        check(A.CORE_MIN_VERSION in str(e), "old core blocked before download: " + affected)
+check(all(A.core_version_allowed(v) for v in ("1.10.7", "1.14.8", "1.14.9", "1.15.0-alpha.16")),
+      "manual versions do not require an artificial minimum")
 for bad in ("../../x", "1.2.3;id", "1.2", "latest2", "http://x/1.2.3"):
     try:
         A.do_core_upgrade({"version": bad})
