@@ -117,13 +117,15 @@ rm -f "$SBCORE_DIR/sing-box.bak"; echo old-config > "$SBCORE_DIR/sb.json"; echo 
   sb(){ exit 0; }; sbactive(){ :; }; lapre(){ inscore=1.11.0; }; sbgeodb(){ :; }; sbshare(){ :; }; sbdiag(){ :; }; sleep(){ :; }
   restartsb(){ echo restart >> "$T/restarts"; }
   systemctl(){ [[ $1 == is-active ]] || return 0; head -n1 "$T/states"; [[ $(wc -l < "$T/states") -gt 1 ]] && sed -i 1d "$T/states"; return 0; }
-  upsbcroe ) > "$T/up.out" 2>&1
+  sbnh=${3:-1.11}; upsbcroe ) > "$T/up.out" 2>&1
 }
 mkpkg 1.15.20
 upgrade 1.15.20 active
 t "menu 8: upgrade replaces core" "$("$SBCORE_DIR/sing-box" version)" "sing-box version 1.15.20"
-t "menu 8: old core kept, config from sb11.json" "$("$SBCORE_DIR/sing-box.bak" version) $(cat "$SBCORE_DIR/sb.json")" "sing-box version 1.11.0 new-config"
+t "menu 8: old core backed up, active config retained" "$("$SBCORE_DIR/sing-box.bak" version) $(cat "$SBCORE_DIR/sb.json")" "sing-box version 1.11.0 old-config"
 t "menu 8: success message" "$(grep -c '成功升级/切换' "$T/up.out")" "1"
+upgrade 1.15.20 active 1.10
+t "menu 8: legacy migration uses sb11.json" "$(cat "$SBCORE_DIR/sb.json")" "new-config"
 mkpkg 1.15.21 badcheck
 upgrade 1.15.21 active
 t "menu 8: incompatible config -> core and config untouched" "$("$SBCORE_DIR/sing-box" version) $(cat "$SBCORE_DIR/sb.json") $(wc -l < "$T/restarts" | tr -d ' ')" "sing-box version 1.11.0 old-config 0"
