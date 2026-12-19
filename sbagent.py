@@ -46,7 +46,7 @@ try:
 except ImportError:  # 极少数精简系统的 python3 不带 sqlite3，流量统计不可用
     sqlite3 = None
 
-VERSION = "1.5.4"
+VERSION = "1.5.5"
 START_TS = time.time()  # 进程启动时间：重启后拒绝启动前签发的请求（内存中的 nonce 表已清空，防止重放）
 UPDATE_BASE = os.environ.get("SB_UPDATE_BASE", "https://raw.githubusercontent.com/yixuexiaoao/sing-box-yg/main")
 SB_SCRIPT = os.environ.get("SB_SCRIPT", "/usr/bin/sb")
@@ -2002,11 +2002,24 @@ def traffic_info(cfg=None):
 UPGRADE_LOCK = threading.Lock()
 
 
+class UpdateRedirect(urllib.request.HTTPRedirectHandler):
+    """升级源可以跳转到 HTTPS 下载站，但不得降级传输。"""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlsplit(newurl).scheme != "https":
+            raise ValueError("升级下载拒绝非 HTTPS 重定向")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def http_get(url, limit=8 * 1024 * 1024):
+    source = urlsplit(url)
+    local = source.scheme == "http" and source.hostname in ("127.0.0.1", "::1", "localhost")
+    if source.scheme != "https" and not local:
+        raise ValueError("升级下载需要 HTTPS，仅本机回环地址可使用 HTTP")
+    opener = urllib.request.build_opener(UpdateRedirect())
     req = urllib.request.Request(url, headers={"User-Agent": "sbagent/" + VERSION})
     for attempt in range(3):
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
+            with opener.open(req, timeout=30) as r:
                 data = r.read(limit + 1)
             break
         except urllib.error.HTTPError as e:
@@ -2893,6 +2906,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         pass
+
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        super().end_headers()
 
     def reply(self, code, body=b"", ctype="text/html"):
         self.send_response(code)

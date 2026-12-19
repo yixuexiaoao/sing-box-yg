@@ -387,6 +387,8 @@ def call(action, params=None, keys=keys):
     body = json.dumps(A.seal({"ts": time.time(), "nonce": os.urandom(8).hex(), "action": action, "params": params or {}}, keys)).encode()
     try:
         with urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:%d/p" % port, body), timeout=10) as r:
+            assert r.headers.get("Cache-Control") == "no-store"
+            assert r.headers.get("X-Content-Type-Options") == "nosniff"
             return r.status, A.unseal(json.loads(r.read()), keys)
     except urllib.error.HTTPError as e:
         return e.code, None
@@ -607,6 +609,20 @@ class _H(_hs.BaseHTTPRequestHandler):
 
 hs = _hs.HTTPServer(("127.0.0.1", 0), _H)
 threading.Thread(target=hs.serve_forever, daemon=True).start()
+redirect = A.UpdateRedirect()
+request = urllib.request.Request("https://example.invalid/releases")
+check(redirect.redirect_request(request, None, 302, "", {}, "https://cdn.example.invalid/pkg").type == "https",
+      "HTTPS release redirect allowed")
+try:
+    redirect.redirect_request(request, None, 302, "", {}, "http://example.invalid/pkg")
+    check(False, "insecure redirect blocked")
+except ValueError:
+    check(True, "insecure redirect blocked")
+try:
+    A.http_get("http://example.invalid/pkg")
+    check(False, "remote plaintext downloads blocked")
+except ValueError:
+    check(True, "remote plaintext downloads blocked")
 A.UPDATE_BASE = "http://127.0.0.1:%d" % hs.server_address[1]
 good_sb = b'#!/bin/bash\nexport sbrepo="x"\necho ok\n'
 new_agent = open(AGENT, "rb").read().replace(b'VERSION = "' + A.VERSION.encode() + b'"', b'VERSION = "9.9.9"')

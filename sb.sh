@@ -434,7 +434,7 @@ if [[ $ver == 1.15.0-alpha.17 ]]; then
         armv7) echo f1cec3338088e4fa2275bbc64a5d1aa4e454bbb36ad5db1608bdd9a79a60b6f3; return;;
     esac
 fi
-curl -fsSL --retry 2 --max-time 20 "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v$ver" |
+curl -q --proto-redir '=https' -fsSL --retry 2 --max-time 20 "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v$ver" |
     jq -er --arg tag "v$ver" --arg name "$asset" '
       select(.immutable == true and .tag_name == $tag) | .assets[]
       | select(.name == $name and .state == "uploaded") | .digest
@@ -449,7 +449,7 @@ digest=$(sbcorehash "$ver" "$cpu") && [[ $digest =~ ^[0-9a-f]{64}$ ]] ||
     { red "无法取得 Sing-box $ver 官方发布的 SHA-256" >&2; return 1; }
 name="sing-box-$ver-linux-$cpu"
 d=$(mktemp -d "$SBCORE_DIR/.core.XXXXXX" 2>/dev/null) || { red "无法创建临时目录" >&2; return 1; }
-if ! curl -fL --retry 2 --connect-timeout 15 ${SBCORE_QUIET:--#} -o "$d/core.tar.gz" "$SBCORE_URL/v$ver/$name.tar.gz"; then
+if ! curl -q --proto-redir '=https' -fL --retry 2 --connect-timeout 15 ${SBCORE_QUIET:--#} -o "$d/core.tar.gz" "$SBCORE_URL/v$ver/$name.tar.gz"; then
 rm -rf "$d"; red "下载 Sing-box $ver 内核失败：版本不存在，或VPS无法访问Github" >&2; return 1
 fi
 if ! printf '%s  %s\n' "$digest" "$d/core.tar.gz" | sha256sum -c - >/dev/null 2>&1; then
@@ -2836,7 +2836,7 @@ x86_64) arch=amd64; digest=55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949
 esac
 if [[ ! -x $target ]] || ! printf '%s  %s\n' "$digest" "$target" | sha256sum -c - >/dev/null 2>&1; then
     tmp=$(mktemp /etc/s-box/.cloudflared.XXXXXX) || return 1
-    if ! curl -fsSL --retry 2 --connect-timeout 10 --max-time 120 -o "$tmp" \
+    if ! curl -q --proto-redir '=https' -fsSL --retry 2 --connect-timeout 10 --max-time 120 -o "$tmp" \
         "https://github.com/cloudflare/cloudflared/releases/download/$version/cloudflared-linux-$arch" ||
         ! printf '%s  %s\n' "$digest" "$tmp" | sha256sum -c - >/dev/null 2>&1 ||
         ! chmod 755 "$tmp" || ! mv -f -- "$tmp" "$target"; then
@@ -3016,7 +3016,7 @@ inssbjsonser
 sbservice
 sbactive
 # 主菜单已获取最新版本号；没有时再下载（加超时，原先无超时，网络不通时会一直卡住）
-if [[ -n $latestV ]]; then echo "$latestV" > /etc/s-box/v; else curl -sL --max-time 10 ${sbrepo}/version | awk -F "更新内容" '{print $1}' | head -n 1 > /etc/s-box/v; fi
+if [[ -n $latestV ]]; then echo "$latestV" > /etc/s-box/v; else curl -q --proto-redir '=https' -sL --max-time 10 ${sbrepo}/version | awk -F "更新内容" '{print $1}' | head -n 1 > /etc/s-box/v; fi
 red "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
 lnsb && blue "Sing-box-yg脚本安装成功，脚本快捷方式：sb" && cronsb
 echo
@@ -4516,7 +4516,7 @@ crontab "$sbcron" >/dev/null 2>&1
 sbupdate_script(){
 local url=$1 target=$2 tmp
 tmp=$(mktemp "${target%/*}/.sb.XXXXXX") || return 1
-if ! curl -fsSL --retry 2 --connect-timeout 15 --max-time 120 -o "$tmp" "$url" || [[ $(head -n 1 "$tmp") != '#!/bin/bash' ]] ||
+if ! curl -q --proto-redir '=https' -fsSL --retry 2 --connect-timeout 15 --max-time 120 -o "$tmp" "$url" || [[ $(head -n 1 "$tmp") != '#!/bin/bash' ]] ||
    ! bash -n "$tmp" || ! chmod 755 "$tmp" || ! mv -f -- "$tmp" "$target"; then
     rm -f -- "$tmp"
     return 1
@@ -4573,7 +4573,7 @@ sbupdate_agent(){
 local url=$1 target=$2 tmp
 command -v python3 >/dev/null 2>&1 || return 1
 tmp=$(mktemp "${target%/*}/.sbagent.XXXXXX") || return 1
-if ! curl -fsSL --retry 2 --connect-timeout 15 --max-time 120 -o "$tmp" "$url" ||
+if ! curl -q --proto-redir '=https' -fsSL --retry 2 --connect-timeout 15 --max-time 120 -o "$tmp" "$url" ||
    ! python3 -c 'import ast, pathlib, sys
 module = ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 assert any(isinstance(node, ast.FunctionDef) and node.name == "main" for node in module.body)
@@ -4603,7 +4603,7 @@ if [[ ! -f '/usr/bin/sb' ]]; then
 red "未正常安装Sing-box-yg" && exit
 fi
 local version_text target_version
-version_text=$(curl -fsSL --max-time 15 "${sbrepo}/version") || { red "读取发布版本失败，未更新脚本"; return 1; }
+version_text=$(curl -q --proto-redir '=https' -fsSL --max-time 15 "${sbrepo}/version") || { red "读取发布版本失败，未更新脚本"; return 1; }
 target_version=${version_text%%$'\n'*}
 target_version=${target_version%%更新内容*}
 [[ $target_version =~ ^v[0-9]+(\.[0-9]+)+$ ]] || { red "发布版本格式错误，未更新脚本"; return 1; }
@@ -5373,7 +5373,7 @@ fi
 
 # 主菜单需要的网络查询同时在后台进行，避免依次等待
 sbpre=$(mktemp -d 2>/dev/null) || { sbpre=/tmp/sbpre.$$; mkdir -p "$sbpre"; }
-curl -sL --max-time 5 ${sbrepo}/version > "$sbpre/ver" 2>/dev/null & sbpp1=$!
+curl -q --proto-redir '=https' -sL --max-time 5 ${sbrepo}/version > "$sbpre/ver" 2>/dev/null & sbpp1=$!
 curl -Ls --max-time 3 https://data.jsdelivr.com/v1/package/gh/SagerNet/sing-box > "$sbpre/jsd" 2>/dev/null & sbpp2=$!
 v4v6_start
 clear
