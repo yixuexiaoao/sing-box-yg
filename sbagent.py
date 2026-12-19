@@ -2217,9 +2217,14 @@ def do_upgrade(p=None):
 # 新内核需能运行并报告相同版本、并通过本机配置的 sing-box check，才会替换；替换前备份内核与 sb.json，
 # 重启后 sing-box 不能稳定运行则恢复旧内核与配置。
 CORE_RELEASE = os.environ.get("SB_CORE_RELEASE", "https://github.com/SagerNet/sing-box/releases/download")
-CORE_STABLE = "1.14.9"
+CORE_STABLE = "1.14.10"
 CORE_PRE = "1.15.0-beta.1"
 CORE_STABLE_DIGESTS = {
+    "amd64": "735c69efe07748af75f29ab5cb6c75b233980cc8591cb8439b037e2d1d1d00ef",
+    "arm64": "93eb704158172adbc85b44670a3dc547db43efd4613a99400e84fdc079de7578",
+    "armv7": "5f33cc0f630952d4440ab578e52155c58db344dfaaae1375c91af99ae8f40f4f",
+}
+CORE_1149_DIGESTS = {
     "amd64": "24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33",
     "arm64": "4b5430e10694163a03abe0781213a4e1d9120394c21b65edcd6337d1b3a0d505",
     "armv7": "10c9e594182f92185281fd7c860d50541ccbff7c2b95bfb141e7c006ab8a3cba",
@@ -2277,6 +2282,8 @@ def core_versions():
 def core_digest(version, cpu, asset):
     if version == CORE_STABLE:
         return CORE_STABLE_DIGESTS[cpu]
+    if version == "1.14.9":
+        return CORE_1149_DIGESTS[cpu]
     if version == CORE_PRE:
         return CORE_PRE_DIGESTS[cpu]
     if version == "1.15.0-alpha.17":

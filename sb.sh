@@ -404,8 +404,8 @@ if ! sbcorevalid "$v" || [[ $v == *-* ]]; then
 v=$(curl -fsSLI -o /dev/null -w '%{url_effective}' --max-time 10 https://github.com/SagerNet/sing-box/releases/latest 2>/dev/null | sed -n 's#.*/tag/v##p')
 fi
 if ! sbcorevalid "$v" || [[ $v == *-* ]]; then lapre; v=$latcore; fi
-if ! sbcorevalid "$v" || [[ $v == *-* ]]; then v=1.14.9; fi
-v=$(printf '%s\n' "$v" 1.14.9 | sort -V | tail -n1)
+if ! sbcorevalid "$v" || [[ $v == *-* ]]; then v=1.14.10; fi
+v=$(printf '%s\n' "$v" 1.14.10 | sort -V | tail -n1)
 fi
 printf '%s\n' "$v"
 }
@@ -413,6 +413,13 @@ printf '%s\n' "$v"
 # 固定版本的摘要来自 SagerNet 发布资产。其他版本只接受官方不可变发布中的摘要。
 sbcorehash(){
 local ver=$1 arch=$2 asset="sing-box-$1-linux-$2.tar.gz"
+if [[ $ver == 1.14.10 ]]; then
+    case $arch in
+        amd64) echo 735c69efe07748af75f29ab5cb6c75b233980cc8591cb8439b037e2d1d1d00ef; return;;
+        arm64) echo 93eb704158172adbc85b44670a3dc547db43efd4613a99400e84fdc079de7578; return;;
+        armv7) echo 5f33cc0f630952d4440ab578e52155c58db344dfaaae1375c91af99ae8f40f4f; return;;
+    esac
+fi
 if [[ $ver == 1.14.9 ]]; then
     case $arch in
         amd64) echo 24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33; return;;

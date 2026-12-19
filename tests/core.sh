@@ -57,8 +57,8 @@ t "modern core retains active config" "$(sbcoreconfig 1.14)" "$SBCORE_DIR/sb.jso
 t "legacy core migrates" "$(sbcoreconfig 1.10)" "$SBCORE_DIR/sb11.json"
 t "modern to legacy" "$(sbcoreconfig 1.14 1.10.7)" "$SBCORE_DIR/sb10.json"
 t "legacy to legacy" "$(sbcoreconfig 1.10 1.10.7)" "$SBCORE_DIR/sb.json"
-t "stable fallback never beta" "$(latcore=1.15.0-beta.1; curl(){ :; }; lapre(){ :; }; sbcorelatest)" "1.14.9"
-t "stale stable index" "$(latcore=1.14.8; sbcorelatest)" "1.14.9"
+t "stable fallback never beta" "$(latcore=1.15.0-beta.1; curl(){ :; }; lapre(){ :; }; sbcorelatest)" "1.14.10"
+t "stale stable index" "$(latcore=1.14.8; sbcorelatest)" "1.14.10"
 t "pre fallback never stable" "$(precore=1.14.9; lapre(){ :; }; sbcorelatest pre)" "1.15.0-beta.1"
 latcore=1.15.10 precore=1.15.0-beta.3
 t "latest from menu cache" "$(sbcorelatest)" "1.15.10"

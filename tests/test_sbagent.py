@@ -222,9 +222,9 @@ check(features == {"ikev2-client": 1, "ikev2-server": 1, "ikev2-dns": 1, "tailsc
 saved_get = A.http_get
 try:
     A.http_get = lambda *args: '{"versions":["1.14.9","1.15.0-alpha.18"]}'
-    check(A.core_versions() == {"latest": "1.14.9", "prerelease": "1.15.0-beta.1"}, "separate stable and beta")
+    check(A.core_versions() == {"latest": "1.14.10", "prerelease": "1.15.0-beta.1"}, "separate stable and beta")
     A.http_get = lambda *args: '{}'
-    check(A.core_versions() == {"latest": "1.14.9", "prerelease": "1.15.0-beta.1"}, "offline channel defaults")
+    check(A.core_versions() == {"latest": "1.14.10", "prerelease": "1.15.0-beta.1"}, "offline channel defaults")
     A.http_get = lambda *args: '{"versions":["1.15.0","1.16.0-beta.2"]}'
     check(A.core_versions() == {"latest": "1.15.0", "prerelease": "1.16.0-beta.2"}, "stable preferred")
 finally:
