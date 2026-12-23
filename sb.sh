@@ -4673,15 +4673,58 @@ echo "$dir/sb.json"
 fi
 }
 
+# 只读对比。发布正文只按文本显示，禁止终端控制字符。
+sbcorecompare(){
+local current=$1 target=$2 base=https://github.com/SagerNet/sing-box
+sbcorevalid "$target" || { echo "目标版本格式错误"; return 1; }
+sbcorevalid "$current" || { echo "无法识别当前内核，目标版本说明：$base/releases/tag/v$target"; return 1; }
+printf '当前 v%s → 目标 v%s\n' "$current" "$target"
+if [[ $current == "$target" ]]; then echo "已是目标版本"; return 0; fi
+[[ $target == *-* ]] && echo "目标为预发布版"
+if [[ ( $current == 1.10.* && $target != 1.10.* ) || ( $current != 1.10.* && $target == 1.10.* ) ]]; then
+echo "跨越 1.10 配置边界，换核时会切换模板。"
+fi
+echo "官方对比：$base/compare/v$current...v$target"
+echo "目标说明：$base/releases/tag/v$target"
+command -v jq >/dev/null || { echo "未安装 jq，请查看官方对比。"; return 0; }
+curl -q -fsSL --proto-redir '=https' --max-time 5 --max-filesize 6291456 \
+  'https://api.github.com/repos/SagerNet/sing-box/releases?per_page=10' 2>/dev/null |
+jq -Rrs --arg cur "$current" --arg dst "$target" '
+  def key:
+    split("-") as $v | ($v[0]|split(".")|map(tonumber)) +
+    (if $v[1] then ($v[1]|split(".")) as $p |
+      [({"alpha":0,"beta":1,"rc":2}[$p[0]]),($p[1]|tonumber)] else [3,0] end);
+  def brief: split("\n") | map(select(test("^ *[-*] ")) | sub("^ *[-*] ";""))
+    | .[:6] | join(" / ") | explode | map(select(.>=32 and (. < 127 or .>159) and (. < 8234 or .>8238) and (. < 8294 or .>8297))) | implode | .[:400];
+  (try fromjson catch []) as $raw |
+  (if ($raw|type)=="array" then $raw else [] end) as $rows |
+  (reduce ($rows[] | objects | select(.draft!=true and (.tag_name|type)=="string" and (.body|type)=="string")) as $r
+    ({}; .[$r.tag_name|ltrimstr("v")] = ($r.body|brief))) as $online |
+  ($online + {"1.14.9":"iOS 和 tvOS 商店版限制 tun.loopback_address，另有常规修复。","1.14.10":"移除 CCM、OCM 服务，停止提供 32 位桌面客户端。使用这些服务的配置需先迁移。","1.15.0-alpha.17":"Tailscale 依赖更新至 1.106.3。","1.15.0-alpha.18":"支持 Tailscale 端点重新认证，无需先退出登录。","1.15.0-beta.1":"新增 IKEv2 客户端、服务端和 DNS，MASQUE 客户端支持静态隧道地址。","1.15.0-beta.2":"新增 SSTP、VPN 用户独立地址池、网关 MAC 匹配和 TLS 乱序分片，支持 CIDR 绑定地址，推出原生 Windows 客户端。","1.15.0-beta.3":"常规修复和改进，上游未列出具体项目。","1.15.0-beta.4":"新增 HTTP/2、HTTP/3 连接轮换、WireGuard 和 Tailscale 协议识别及 resolve 的 route_only。NaiveProxy 接收窗口设置有变化，quic_session_receive_window 已弃用。"}) as $all |
+  ($cur|key) as $a | ($dst|key) as $b |
+  ([$a,$b]|sort) as $range |
+  (if $a>$b then "降级：以下是回退区间的变更，较新配置可能不兼容。" else "升级：以下是版本区间的变更。" end),
+  (if ($rows|length)==0 then "在线记录不可用，仅显示内置摘要。" else "近期发布摘要，可能不完整。" end),
+  (if ($all[$dst] // "")=="" then "目标版摘要暂缺，请查阅目标说明。" elif $a>$b then "目标版说明 · "+$all[$dst] else empty end),
+  ($all | to_entries | map(select(.key|test("^[0-9]{1,3}([.][0-9]{1,3}){2}(-(alpha|beta|rc)[.][0-9]{1,3})?\\z")) |
+    select(.value!="") | .key as $v |
+    select(($v|contains("-")|not) or ($cur|startswith(($v|split("-")[0])+"-")) or ($dst|startswith(($v|split("-")[0])+"-"))) |
+    select(($v|key)>$range[0] and ($v|key)<=$range[1])) |
+    sort_by(.key|key) | reverse | .[:10][] | "  v"+.key+"  "+.value)
+' || echo "摘要读取失败，请查看官方对比。"
+}
+
 upsbcroe(){
 sbactive
 lapre
 [[ $inscore =~ ^[0-9.]+$ ]] && lat="【已安装v$inscore】" || pre="【已安装v$inscore】"
+green "当前内核：${inscore:-未知}  正式版：$(sbcorelatest)  测试版：$(sbcorelatest pre)"
 green "1：最新正式版（默认） ${bblue}${lat}${plain}"
 green "2：最新测试版 ${bblue}${pre}${plain}"
 green "3：指定内核版本"
 green "0：返回上层"
-readp "请选择【0-3，回车选正式版】：" menu
+green "4：查看当前与目标版本的区别（不换核）"
+readp "请选择【0-4，回车选正式版】：" menu
 menu=${menu:-1}
 if [ "$menu" = "1" ]; then
 upcore=$(sbcorelatest)
@@ -4691,6 +4734,16 @@ elif [ "$menu" = "3" ]; then
 echo
 green "可指定正式版或测试版，需有可验证的官方 SHA-256。旧版本可能缺少安全修复。"
 readp "请输入Sing-box版本号：" upcore
+elif [[ $menu == 4 ]]; then
+local compare_target
+readp "回车对比正式版，输入 pre 对比测试版，或输入版本号：" compare_target
+case "$compare_target" in
+    "") compare_target=$(sbcorelatest);;
+    pre) compare_target=$(sbcorelatest pre);;
+esac
+sbcorecompare "$inscore" "${compare_target#v}"
+readp "回车返回内核菜单" compare_target
+upsbcroe; return
 else
 sb
 fi

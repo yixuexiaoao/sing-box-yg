@@ -1,7 +1,7 @@
 #!/bin/bash
 # Sing-box 内核下载/校验/替换测试：从 sb.sh 提取真实函数，用本地假压缩包（file://）代替 GitHub（bash tests/core.sh）
 cd "$(dirname "$0")/.." || exit 1
-source <(sed -n '/^yellow(){/p;/^blue(){/p;/^red(){/p;/^green(){/p' sb.sh; sed -n '/^sbcoreconfig(){/,/^}/p;/^sbcorevalid(){/,/^}/p;/^sbcorelatest(){/,/^}/p;/^sbcorefetch(){/,/^}/p;/^sbcoreinstall(){/,/^}/p;/^warpcheck(){/,/^}/p' sb.sh)
+source <(sed -n '/^yellow(){/p;/^blue(){/p;/^red(){/p;/^green(){/p' sb.sh; sed -n '/^sbcorecompare(){/,/^}/p;/^sbcoreconfig(){/,/^}/p;/^sbcorevalid(){/,/^}/p;/^sbcorelatest(){/,/^}/p;/^sbcorefetch(){/,/^}/p;/^sbcoreinstall(){/,/^}/p;/^warpcheck(){/,/^}/p' sb.sh)
 export LANG=en_US.UTF-8
 fails=0; t(){ if [[ "$2" == "$3" ]]; then echo "PASS $1"; else echo "FAIL $1: got [$2] want [$3]"; fails=$((fails+1)); fi; }
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
@@ -60,6 +60,13 @@ t "legacy to legacy" "$(sbcoreconfig 1.10 1.10.7)" "$SBCORE_DIR/sb.json"
 t "stable fallback never beta" "$(latcore=1.15.0-beta.1; curl(){ :; }; lapre(){ :; }; sbcorelatest)" "1.14.10"
 t "stale stable index" "$(latcore=1.14.8; sbcorelatest)" "1.14.10"
 t "pre fallback never stable" "$(precore=1.14.9; lapre(){ :; }; sbcorelatest pre)" "1.15.0-beta.1"
+(
+curl(){ printf '%s' '[{"tag_name":"v1.14.11","body":"* upstream fix"},{"tag_name":"v1.14.11-beta.1","body":"* skip me"}]'; }
+sbcorecompare 1.14.9 1.14.11
+) > "$T/diff"
+t "stable interval includes fixes only" "$(grep -c 'upstream fix' "$T/diff") $(grep -c 'skip me' "$T/diff") $(grep -c '移除 CCM' "$T/diff")" "1 0 1"
+t "offline rollback" "$(curl(){ :; }; sbcorecompare 1.15.0-beta.4 1.15.0-beta.2 | grep -c '降级：')" "1"
+t "same version" "$(sbcorecompare 1.14.10 1.14.10 | tail -n1)" "已是目标版本"
 latcore=1.15.10 precore=1.15.0-beta.3
 t "latest from menu cache" "$(sbcorelatest)" "1.15.10"
 t "prerelease from menu cache" "$(sbcorelatest pre)" "1.15.0-beta.3"
@@ -121,7 +128,7 @@ rm -f "$SBCORE_DIR/sing-box.bak"; echo old-config > "$SBCORE_DIR/sb.json"; echo 
   sb(){ exit 0; }; sbactive(){ :; }; lapre(){ inscore=1.11.0; }; sbgeodb(){ :; }; sbshare(){ :; }; sbdiag(){ :; }; sleep(){ :; }
   restartsb(){ echo restart >> "$T/restarts"; }
   systemctl(){ [[ $1 == is-active ]] || return 0; head -n1 "$T/states"; [[ $(wc -l < "$T/states") -gt 1 ]] && sed -i 1d "$T/states"; return 0; }
-  sbnh=${3:-1.11}; upsbcroe ) > "$T/up.out" 2>&1
+  latcore=1.14.10 precore=1.15.0-beta.4; sbnh=${3:-1.11}; upsbcroe ) > "$T/up.out" 2>&1
 }
 mkpkg 1.15.20
 upgrade 1.15.20 active
