@@ -219,12 +219,28 @@ features = A.core_features({"endpoints": [{"type": "ikev2-client", "password": "
     {"type": "masque-client"}, {"type": "tailscale"}, None], "dns": {"servers": [{"type": "ikev2"}]}})
 check(features == {"ikev2-client": 1, "ikev2-server": 1, "ikev2-dns": 1, "tailscale": 1,
                    "masque-client": 2, "masque-static": 1}, "1.15 feature counts omit credentials and addresses")
+beta_features = A.core_features({"endpoints": [
+    {"type":"wireguard","peers":[{"tag":"hidden"},{"allowed_ips":["10.0.0.0/8"]}]},
+    {"type":"tailscale","derp_dialer":{}},{"type":"masque-client","capsule_include_context_id":False}]})
+check(all(beta_features.get(k) == 1 for k in ("wg-tagged","wg-legacy","ts-custom","masque-legacy"))
+      and "hidden" not in str(beta_features), "beta.5+ endpoint flags without secrets")
+fixture_path = os.path.join(T, "wg.json")
+wg = b'{"endpoints":[{"type":"wireguard","tag":"warp-out","peers":[{"public_key":"bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",\n"allowed_ips": [\n"0.0.0.0/0",\n"::/0"\n],\n"reserved":[0,0,0]}]}]}'
+open(fixture_path,"wb").write(wg)
+native = A.warp_candidate(fixture_path,"1.15.0-beta.6")
+check(native and b"allowed_ips" not in native and native.count(b"\n")==wg.count(b"\n") and
+      A.warp_candidate(fixture_path,"1.15.0-beta.4") is None, "native WARP preserves line numbers")
+open(fixture_path,"wb").write(native)
+check(A.warp_candidate(fixture_path,"1.14.11")==wg,"WARP downgrade restores original bytes")
+for custom in (wg.replace(b'0.0.0.0/0',b'10.0.0.0/8'),wg.replace(b'"peers":[',b'"peers":[{},')):
+    open(fixture_path,"wb").write(custom)
+    check(A.warp_candidate(fixture_path,"1.15.0-beta.6") is None,"custom peer preserved")
 saved_get = A.http_get
 try:
     A.http_get = lambda *args: '{"versions":["1.14.9","1.15.0-alpha.18"]}'
-    check(A.core_versions() == {"latest": "1.14.10", "prerelease": "1.15.0-beta.1"}, "separate stable and beta")
+    check(A.core_versions() == {"latest": "1.14.11", "prerelease": "1.15.0-beta.6"}, "separate stable and beta")
     A.http_get = lambda *args: '{}'
-    check(A.core_versions() == {"latest": "1.14.10", "prerelease": "1.15.0-beta.1"}, "offline channel defaults")
+    check(A.core_versions() == {"latest": "1.14.11", "prerelease": "1.15.0-beta.6"}, "offline channel defaults")
     A.http_get = lambda *args: '{"versions":["1.15.0","1.16.0-beta.2"]}'
     check(A.core_versions() == {"latest": "1.15.0", "prerelease": "1.16.0-beta.2"}, "stable preferred")
 finally:

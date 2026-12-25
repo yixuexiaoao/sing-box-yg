@@ -57,19 +57,19 @@ t "modern core retains active config" "$(sbcoreconfig 1.14)" "$SBCORE_DIR/sb.jso
 t "legacy core migrates" "$(sbcoreconfig 1.10)" "$SBCORE_DIR/sb11.json"
 t "modern to legacy" "$(sbcoreconfig 1.14 1.10.7)" "$SBCORE_DIR/sb10.json"
 t "legacy to legacy" "$(sbcoreconfig 1.10 1.10.7)" "$SBCORE_DIR/sb.json"
-t "stable fallback never beta" "$(latcore=1.15.0-beta.1; curl(){ :; }; lapre(){ :; }; sbcorelatest)" "1.14.10"
-t "stale stable index" "$(latcore=1.14.8; sbcorelatest)" "1.14.10"
-t "pre fallback never stable" "$(precore=1.14.9; lapre(){ :; }; sbcorelatest pre)" "1.15.0-beta.1"
+t "stable fallback never beta" "$(latcore=1.15.0-beta.1; curl(){ :; }; lapre(){ :; }; sbcorelatest)" "1.14.11"
+t "stale stable index" "$(latcore=1.14.8; sbcorelatest)" "1.14.11"
+t "pre fallback never stable" "$(precore=1.14.9; lapre(){ :; }; sbcorelatest pre)" "1.15.0-beta.6"
 (
-curl(){ printf '%s' '[{"tag_name":"v1.14.11","body":"* upstream fix"},{"tag_name":"v1.14.11-beta.1","body":"* skip me"}]'; }
-sbcorecompare 1.14.9 1.14.11
+curl(){ printf '%s' '[{"tag_name":"v1.14.12","body":"* upstream fix"},{"tag_name":"v1.14.11-beta.1","body":"* skip me"}]'; }
+sbcorecompare 1.14.9 1.14.12
 ) > "$T/diff"
 t "stable interval includes fixes only" "$(grep -c 'upstream fix' "$T/diff") $(grep -c 'skip me' "$T/diff") $(grep -c '移除 CCM' "$T/diff")" "1 0 1"
 t "offline rollback" "$(curl(){ :; }; sbcorecompare 1.15.0-beta.4 1.15.0-beta.2 | grep -c '降级：')" "1"
 t "same version" "$(sbcorecompare 1.14.10 1.14.10 | tail -n1)" "已是目标版本"
-latcore=1.15.10 precore=1.15.0-beta.3
+latcore=1.15.10 precore=1.15.0-beta.7
 t "latest from menu cache" "$(sbcorelatest)" "1.15.10"
-t "prerelease from menu cache" "$(sbcorelatest pre)" "1.15.0-beta.3"
+t "prerelease from menu cache" "$(sbcorelatest pre)" "1.15.0-beta.7"
 
 # 下载成功 → 返回临时目录中的可执行文件，安装后旧内核保留为 .bak
 mkpkg 1.15.10

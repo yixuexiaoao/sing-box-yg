@@ -46,7 +46,7 @@ try:
 except ImportError:  # 极少数精简系统的 python3 不带 sqlite3，流量统计不可用
     sqlite3 = None
 
-VERSION = "1.5.5"
+VERSION = "1.5.6"
 START_TS = time.time()  # 进程启动时间：重启后拒绝启动前签发的请求（内存中的 nonce 表已清空，防止重放）
 UPDATE_BASE = os.environ.get("SB_UPDATE_BASE", "https://raw.githubusercontent.com/yixuexiaoao/sing-box-yg/main")
 SB_SCRIPT = os.environ.get("SB_SCRIPT", "/usr/bin/sb")
@@ -2217,9 +2217,10 @@ def do_upgrade(p=None):
 # 新内核需能运行并报告相同版本、并通过本机配置的 sing-box check，才会替换；替换前备份内核与 sb.json，
 # 重启后 sing-box 不能稳定运行则恢复旧内核与配置。
 CORE_RELEASE = os.environ.get("SB_CORE_RELEASE", "https://github.com/SagerNet/sing-box/releases/download")
-CORE_STABLE = "1.14.10"
-CORE_PRE = "1.15.0-beta.1"
-CORE_STABLE_DIGESTS = {
+CORE_STABLE = "1.14.11"
+CORE_PRE = "1.15.0-beta.6"
+CORE_STABLE_DIGESTS = {"amd64":"4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec","arm64":"ec4d676f4f92b6f75065eb9b8e5ea9a3f4181d0624ba1517b5bebd4409bf4182","armv7":"a5ab2c914082f3f3c20fbb3608ffcc7fc13ca134889a0925dd46e0b64216e137"}
+CORE_11410_DIGESTS = {
     "amd64": "735c69efe07748af75f29ab5cb6c75b233980cc8591cb8439b037e2d1d1d00ef",
     "arm64": "93eb704158172adbc85b44670a3dc547db43efd4613a99400e84fdc079de7578",
     "armv7": "5f33cc0f630952d4440ab578e52155c58db344dfaaae1375c91af99ae8f40f4f",
@@ -2229,7 +2230,8 @@ CORE_1149_DIGESTS = {
     "arm64": "4b5430e10694163a03abe0781213a4e1d9120394c21b65edcd6337d1b3a0d505",
     "armv7": "10c9e594182f92185281fd7c860d50541ccbff7c2b95bfb141e7c006ab8a3cba",
 }
-CORE_PRE_DIGESTS = {
+CORE_PRE_DIGESTS = {"amd64":"740f5378fe1b4c31385755837ebfbd3a87aed2c70dbbd6fd43331202e7d0d340","arm64":"e7d0ac9c8d62d5d60ea915da9a4746845fc98321df15bfa2206d92b1430e296d","armv7":"7778f9debf1c908af9815055f6415ba6ff107a5f0f0b23c7b5bf33914e5c1225"}
+CORE_BETA1_DIGESTS = {
     "amd64": "de79d0b54d1e633072b97500d914ee22917cbe5cd328b01a1d2a74dc6cc1d686",
     "arm64": "272396291a0341e97e93fb76e54ed184f4160b3f428f84828410c3fbfd918257",
     "armv7": "db4b84688cc0b4eb8d5f52757acab1cd2c73f8d69683ab85b744afdb5e2f17b7",
@@ -2282,6 +2284,10 @@ def core_versions():
 def core_digest(version, cpu, asset):
     if version == CORE_STABLE:
         return CORE_STABLE_DIGESTS[cpu]
+    if version == "1.14.10":
+        return CORE_11410_DIGESTS[cpu]
+    if version == "1.15.0-beta.1":
+        return CORE_BETA1_DIGESTS[cpu]
     if version == "1.14.9":
         return CORE_1149_DIGESTS[cpu]
     if version == CORE_PRE:
@@ -2309,6 +2315,41 @@ def core_upgrade_config(old, target):
     if CORE_VERSION_RE.fullmatch(old) and old.startswith("1.10.") != target.startswith("1.10."):
         return os.path.join(SB_DIR, "sb10.json" if target.startswith("1.10.") else "sb11.json")
     return os.path.join(SB_DIR, "sb.json")
+
+
+def warp_candidate(path, target):
+    """仅识别 YG 单对端全路由模板，保留换行、注释和固定行号。"""
+    if not core_version_allowed(target):
+        return None
+    native = ver_key(target) >= ver_key("1.15.0-beta.5")
+    legacy = b'"allowed_ips": [\n"0.0.0.0/0",\n"::/0"\n],'
+    marker = b'// YG WARP default peer (1.15+)\n\n\n'
+    source, dest = (legacy, marker) if native else (marker, legacy)
+    with open(path, "rb") as f:
+        raw = f.read()
+    if raw.count(source) != 1:
+        return None
+    changed = raw.replace(source, dest, 1)
+    def parse(data):
+        return json.loads(mask_trailing_commas(mask_json_comments(data.decode("utf-8"))))
+    try:
+        before = parse(raw)
+        endpoints = [e for e in before.get("endpoints", []) if e.get("tag") == "warp-out"]
+        if len(endpoints) != 1 or endpoints[0].get("type") != "wireguard":
+            return None
+        peers = endpoints[0].get("peers", [])
+        if len(peers) != 1 or peers[0].get("tag") or peers[0].get("public_key") != "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=":
+            return None
+        if native:
+            if peers[0].pop("allowed_ips", None) != ["0.0.0.0/0", "::/0"]:
+                return None
+        elif "allowed_ips" not in peers[0]:
+            peers[0]["allowed_ips"] = ["0.0.0.0/0", "::/0"]
+        else:
+            return None
+        return changed if parse(changed) == before else None
+    except (ValueError, AttributeError, TypeError, KeyError):
+        return None
 
 
 def atomic_copy(src, dest):
@@ -2356,6 +2397,8 @@ def do_core_upgrade(p=None):
             binary = tf.extractfile(member).read()
         active_cfg = os.path.join(SB_DIR, "sb.json")
         cfg = core_upgrade_config(old, want)
+        candidate = warp_candidate(cfg, want)
+        staged_cfg = None
         fd, new_bin = tempfile.mkstemp(prefix=".sing-box-core-", dir=os.path.dirname(SB_BIN) or ".")
         try:
             with os.fdopen(fd, "wb") as f:
@@ -2364,7 +2407,11 @@ def do_core_upgrade(p=None):
             rc, out = runs([new_bin, "version"])
             if rc != 0 or ("sing-box version " + want) not in out.splitlines():
                 raise RuntimeError("新内核无法运行或版本不符：" + out[:200])
-            rc, out = runs([new_bin, "check", "-c", cfg])
+            if candidate is not None:
+                fd, staged_cfg = tempfile.mkstemp(dir=SB_DIR, suffix=".json")
+                with os.fdopen(fd, "wb") as f:
+                    f.write(candidate)
+            rc, out = runs([new_bin, "check", "-c", staged_cfg or cfg])
             if rc != 0:
                 raise RuntimeError("新内核不兼容当前配置（sing-box check 失败），未做任何改动：" + out[:300])
             backup_root = os.path.join(SB_DIR, "backup")
@@ -2374,11 +2421,16 @@ def do_core_upgrade(p=None):
             shutil.copy2(active_cfg, os.path.join(bdir, "sb.json"))
             os.replace(new_bin, SB_BIN)
         finally:
+            if staged_cfg and os.path.exists(staged_cfg):
+                os.remove(staged_cfg)
             if os.path.exists(new_bin):
                 os.remove(new_bin)
         config_changed = False
         try:
-            if cfg != active_cfg:
+            if candidate is not None:
+                write(active_cfg, candidate.decode("utf-8"), 0o600)
+                config_changed = True
+            elif cfg != active_cfg:
                 atomic_copy(cfg, active_cfg)
                 config_changed = True
             rc, msg = svc_restart("sing-box")
@@ -2442,6 +2494,19 @@ def core_features(cfg):
               for kind in ("ikev2-client", "ikev2-server", "masque-client", "tailscale")}
     counts["ikev2-dns"] = sum(isinstance(s, dict) and s.get("type") == "ikev2" for s in servers or [])
     counts["masque-static"] = sum(e.get("type") == "masque-client" and bool(e.get("address")) for e in endpoints)
+    for ep in endpoints:
+        kind = ep.get("type")
+        if kind == "wireguard":
+            for peer in ep.get("peers") or []:
+                if not isinstance(peer, dict):
+                    continue
+                for field, name in (("tag", "wg-tagged"), ("allowed_ips", "wg-legacy")):
+                    if peer.get(field):
+                        counts[name] = counts.get(name, 0) + 1
+        if kind == "tailscale" and any(k in ep for k in ("derp_region", "derp_servers", "derp_dialer", "wireguard_dialer", "disable_control_derp_servers")):
+            counts["ts-custom"] = counts.get("ts-custom", 0) + 1
+        if kind == "masque-client" and "capsule_include_context_id" in ep:
+            counts["masque-legacy"] = counts.get("masque-legacy", 0) + 1
     return counts
 
 
@@ -3438,7 +3503,16 @@ def main():
     p.add_argument("version", nargs="?", default="latest")
     sp.add_parser("apiinfo")
     sp.add_parser("apidiagnose", help="只读本机接入自检，输出脱敏摘要")
+    p = sp.add_parser("warp-preview", help="生成换核前的 WARP 候选配置（仅本机）")
+    p.add_argument("source")
+    p.add_argument("target")
+    p.add_argument("output")
     a = ap.parse_args()
+    if a.cmd == "warp-preview":
+        result = warp_candidate(a.source, a.target)
+        if result is not None:
+            write(a.output, result.decode("utf-8"), 0o600)
+        return
     out = lambda o: print(json.dumps(o, ensure_ascii=False, indent=2))
     if a.cmd == "logs":
         res = query_logs({"ip": a.ip, "q": a.q, "proto": a.proto, "hours": a.hours, "limit": a.limit, "err": a.err})

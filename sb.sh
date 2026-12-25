@@ -396,16 +396,16 @@ local v
 if [[ $1 == pre ]]; then
 v=$precore
 if ! sbcorevalid "$v" || [[ $v != *-* ]]; then lapre; v=$precore; fi
-if ! sbcorevalid "$v" || [[ $v != *-* ]]; then v=1.15.0-beta.1; fi
-v=$(printf '%s\n' "$v" 1.15.0-beta.1 | sort -V | tail -n1)
+if ! sbcorevalid "$v" || [[ $v != *-* ]]; then v=1.15.0-beta.6; fi
+v=$(printf '%s\n' "$v" 1.15.0-beta.6 | sort -V | tail -n1)
 else
 v=$latcore
 if ! sbcorevalid "$v" || [[ $v == *-* ]]; then
 v=$(curl -fsSLI -o /dev/null -w '%{url_effective}' --max-time 10 https://github.com/SagerNet/sing-box/releases/latest 2>/dev/null | sed -n 's#.*/tag/v##p')
 fi
 if ! sbcorevalid "$v" || [[ $v == *-* ]]; then lapre; v=$latcore; fi
-if ! sbcorevalid "$v" || [[ $v == *-* ]]; then v=1.14.10; fi
-v=$(printf '%s\n' "$v" 1.14.10 | sort -V | tail -n1)
+if ! sbcorevalid "$v" || [[ $v == *-* ]]; then v=1.14.11; fi
+v=$(printf '%s\n' "$v" 1.14.11 | sort -V | tail -n1)
 fi
 printf '%s\n' "$v"
 }
@@ -413,6 +413,20 @@ printf '%s\n' "$v"
 # 固定版本的摘要来自 SagerNet 发布资产。其他版本只接受官方不可变发布中的摘要。
 sbcorehash(){
 local ver=$1 arch=$2 asset="sing-box-$1-linux-$2.tar.gz"
+if [[ $ver == 1.14.11 ]]; then
+    case $arch in
+        amd64) echo 4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec; return;;
+        arm64) echo ec4d676f4f92b6f75065eb9b8e5ea9a3f4181d0624ba1517b5bebd4409bf4182; return;;
+        armv7) echo a5ab2c914082f3f3c20fbb3608ffcc7fc13ca134889a0925dd46e0b64216e137; return;;
+    esac
+fi
+if [[ $ver == 1.15.0-beta.6 ]]; then
+    case $arch in
+        amd64) echo 740f5378fe1b4c31385755837ebfbd3a87aed2c70dbbd6fd43331202e7d0d340; return;;
+        arm64) echo e7d0ac9c8d62d5d60ea915da9a4746845fc98321df15bfa2206d92b1430e296d; return;;
+        armv7) echo 7778f9debf1c908af9815055f6415ba6ff107a5f0f0b23c7b5bf33914e5c1225; return;;
+    esac
+fi
 if [[ $ver == 1.14.10 ]]; then
     case $arch in
         amd64) echo 735c69efe07748af75f29ab5cb6c75b233980cc8591cb8439b037e2d1d1d00ef; return;;
@@ -4071,11 +4085,13 @@ wgres=$(sed -n '165s/.*\[\(.*\)\].*/\1/p' /etc/s-box/sb.json)
 wgip=$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.outbounds[] | select(.type == "wireguard") | .server')
 wgpo=$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.outbounds[] | select(.type == "wireguard") | .server_port')
 else
-wgipv6=$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.endpoints[] | .address[1] | split("/")[0]')
-wgprkey=$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.endpoints[] | .private_key')
-wgres=$(sed -n '142s/.*\[\(.*\)\].*/\1/p' /etc/s-box/sb.json)
-wgip=$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.endpoints[] | .peers[].address')
-wgpo=$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.endpoints[] | .peers[].port')
+local warp_info
+warp_info=$(sb_share_json /etc/s-box/sb.json | jq -er '
+  [.endpoints[]? | select(.type=="wireguard" and .tag=="warp-out")] |
+  select(length==1) | .[0] | select((.peers|length)==1) |
+  [(.address[1]|split("/")[0]), .private_key, (.peers[0].reserved|join(",")), .peers[0].address, .peers[0].port] | @tsv') ||
+    { red "找不到唯一的单对端 warp-out，已保留自定义配置"; return 1; }
+IFS=$'\t' read -r wgipv6 wgprkey wgres wgip wgpo <<< "$warp_info"
 fi
 echo
 green "当前warp-wireguard可更换的参数如下："
@@ -4087,6 +4103,15 @@ yellow "1：更换warp-wireguard账户"
 yellow "0：返回上层"
 readp "请选择【0-1】：" menu
 if [ "$menu" = "1" ]; then
+if [[ $num == 11 ]]; then
+local active_eps template_eps
+active_eps=$(sb_share_json /etc/s-box/sb.json | jq -ceS '.endpoints | map(if .tag=="warp-out" and .peers[0].allowed_ips==["0.0.0.0/0","::/0"] then del(.peers[0].allowed_ips) else . end)') || return 1
+template_eps=$(sb_share_json /etc/s-box/sb11.json | jq -ceS '.endpoints | map(if .tag=="warp-out" and .peers[0].allowed_ips==["0.0.0.0/0","::/0"] then del(.peers[0].allowed_ips) else . end)') || return 1
+if [[ $active_eps != "$template_eps" ]]; then
+red "活动端点与模板不一致，更换账户会覆盖自定义端点，已取消"
+return 1
+fi
+fi
 green "生成新的 WARP 账户，或输入自有账户的参数。"
 warpwg || return 1
 echo
@@ -4700,7 +4725,7 @@ jq -Rrs --arg cur "$current" --arg dst "$target" '
   (if ($raw|type)=="array" then $raw else [] end) as $rows |
   (reduce ($rows[] | objects | select(.draft!=true and (.tag_name|type)=="string" and (.body|type)=="string")) as $r
     ({}; .[$r.tag_name|ltrimstr("v")] = ($r.body|brief))) as $online |
-  ($online + {"1.14.9":"iOS 和 tvOS 商店版限制 tun.loopback_address，另有常规修复。","1.14.10":"移除 CCM、OCM 服务，停止提供 32 位桌面客户端。使用这些服务的配置需先迁移。","1.15.0-alpha.17":"Tailscale 依赖更新至 1.106.3。","1.15.0-alpha.18":"支持 Tailscale 端点重新认证，无需先退出登录。","1.15.0-beta.1":"新增 IKEv2 客户端、服务端和 DNS，MASQUE 客户端支持静态隧道地址。","1.15.0-beta.2":"新增 SSTP、VPN 用户独立地址池、网关 MAC 匹配和 TLS 乱序分片，支持 CIDR 绑定地址，推出原生 Windows 客户端。","1.15.0-beta.3":"常规修复和改进，上游未列出具体项目。","1.15.0-beta.4":"新增 HTTP/2、HTTP/3 连接轮换、WireGuard 和 Tailscale 协议识别及 resolve 的 route_only。NaiveProxy 接收窗口设置有变化，quic_session_receive_window 已弃用。"}) as $all |
+  ($online + {"1.14.11":"常规修复和改进，上游未列出具体项目。","1.15.0-beta.5":"WireGuard 支持按 peer 选对端，allowed_ips 已弃用。Tailscale 支持按引用选出口及自定义 DERP。MASQUE 服务端增加用户路由授权，客户端改用 disable_capsule_context_id。OpenConnect 新增 F5 SAML，Tailcat 的 DERP 配置有变化。","1.15.0-beta.6":"常规修复和改进，上游未列出具体项目。","1.14.9":"iOS 和 tvOS 商店版限制 tun.loopback_address，另有常规修复。","1.14.10":"移除 CCM、OCM 服务，停止提供 32 位桌面客户端。使用这些服务的配置需先迁移。","1.15.0-alpha.17":"Tailscale 依赖更新至 1.106.3。","1.15.0-alpha.18":"支持 Tailscale 端点重新认证，无需先退出登录。","1.15.0-beta.1":"新增 IKEv2 客户端、服务端和 DNS，MASQUE 客户端支持静态隧道地址。","1.15.0-beta.2":"新增 SSTP、VPN 用户独立地址池、网关 MAC 匹配和 TLS 乱序分片，支持 CIDR 绑定地址，推出原生 Windows 客户端。","1.15.0-beta.3":"常规修复和改进，上游未列出具体项目。","1.15.0-beta.4":"新增 HTTP/2、HTTP/3 连接轮换、WireGuard 和 Tailscale 协议识别及 resolve 的 route_only。NaiveProxy 接收窗口设置有变化，quic_session_receive_window 已弃用。"}) as $all |
   ($cur|key) as $a | ($dst|key) as $b |
   ([$a,$b]|sort) as $range |
   (if $a>$b then "降级：以下是回退区间的变更，较新配置可能不兼容。" else "升级：以下是版本区间的变更。" end),
@@ -4750,27 +4775,37 @@ fi
 upcore=${upcore#v}
 if sbcorevalid "$upcore"; then
 green "开始下载并更新Sing-box内核 $upcore ……请稍等"
-local bin config oldnh
+local bin config oldnh stage=""
 if [[ $inscore == *-* && $upcore != *-* ]]; then yellow "将由测试版切换到正式版，测试版专属配置可能不兼容。"; fi
 bin=$(sbcorefetch "$upcore") || { yellow "当前内核未做任何改动"; sleep 2; upsbcroe; return; }
 config=$(sbcoreconfig "$sbnh" "$upcore")
+if command -v python3 >/dev/null && grep -q '^def warp_candidate(' /etc/s-box/sbagent.py 2>/dev/null; then
+stage=$(mktemp /etc/s-box/.warp-check.XXXXXX.json) || return 1
+if ! python3 /etc/s-box/sbagent.py warp-preview "$config" "$upcore" "$stage"; then
+rm -f -- "$stage"; rm -rf "${bin%/*/*}"; red "无法生成候选配置，已取消换核"; return 1
+fi
+if [[ -s $stage ]]; then config=$stage; else rm -f -- "$stage"; stage=""; fi
+fi
 # 新内核不兼容当前配置时不替换（原先直接替换，sing-box 无法启动）
 if ! (cd /root 2>/dev/null; "$bin" check -c "$config") >/dev/null 2>&1; then
+[[ -z $stage ]] || rm -f -- "$stage"
 rm -rf "${bin%/*/*}"
 red "Sing-box $upcore 与当前配置不兼容（sing-box check 失败），当前内核未做任何改动" && sleep 2 && upsbcroe; return
 fi
 oldnh=$sbnh
-cp -f /etc/s-box/sb.json /etc/s-box/sb.json.bak || { red "配置备份失败，已取消换核"; return 1; }
-sbcoreinstall "$bin" || { red "替换内核失败，当前内核未做任何改动" && upsbcroe; return; }
+cp -f /etc/s-box/sb.json /etc/s-box/sb.json.bak || { [[ -z $stage ]] || rm -f -- "$stage"; red "配置备份失败，已取消换核"; return 1; }
+sbcoreinstall "$bin" || { [[ -z $stage ]] || rm -f -- "$stage"; red "替换内核失败，当前内核未做任何改动" && upsbcroe; return; }
 sbnh=$(/etc/s-box/sing-box version 2>/dev/null | awk '/version/{print $NF}' 2>/dev/null | cut -d '.' -f 1,2)
 sbgeodb fg
 if [[ $config != /etc/s-box/sb.json ]] && ! cp "$config" /etc/s-box/sb.json; then
+[[ -z $stage ]] || rm -f -- "$stage"
 mv -f /etc/s-box/sing-box.bak /etc/s-box/sing-box
 mv -f /etc/s-box/sb.json.bak /etc/s-box/sb.json
 sbnh=$oldnh
 red "配置迁移失败，已取消换核"
 return 1
 fi
+[[ -z $stage ]] || rm -f -- "$stage"
 restartsb
 # 新内核启动失败：恢复旧内核与配置。需连续5秒都在运行（启动后立即崩溃时，systemd 会短暂显示 active 后进入自动重启）
 local i ok=1
