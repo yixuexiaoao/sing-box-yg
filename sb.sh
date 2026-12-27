@@ -4740,45 +4740,65 @@ jq -Rrs --arg cur "$current" --arg dst "$target" '
 ' || echo "摘要读取失败，请查看官方对比。"
 }
 
+# 同一基础版本按 alpha、beta、rc、正式版排序，避免 sort -V 把正式版排在测试版前。
+sbcorekey(){
+local rank=3
+sbcorevalid "$1" || return 1
+case ${BASH_REMATCH[5]} in alpha) rank=0;; beta) rank=1;; rc) rank=2;; esac
+printf '%03d%03d%03d%d%03d' "$((10#${BASH_REMATCH[1]}))" "$((10#${BASH_REMATCH[2]}))" "$((10#${BASH_REMATCH[3]}))" "$rank" "$((10#${BASH_REMATCH[6]:-0}))"
+}
+
 upsbcroe(){
+local menu upcore compare_target stable preview current_key target_key answer
 sbactive
 lapre
-[[ $inscore =~ ^[0-9.]+$ ]] && lat="【已安装v$inscore】" || pre="【已安装v$inscore】"
-green "当前内核：${inscore:-未知}  正式版：$(sbcorelatest)  测试版：$(sbcorelatest pre)"
-green "1：最新正式版（默认） ${bblue}${lat}${plain}"
-green "2：最新测试版 ${bblue}${pre}${plain}"
+stable=$(sbcorelatest)
+preview=$(sbcorelatest pre)
+current_key=$(sbcorekey "$inscore") || current_key=
+while true; do
+green "当前内核：${inscore:-未知}"
+green "1：最新正式版 v$stable（默认）"
+green "2：最新测试版 v$preview"
 green "3：指定内核版本"
-green "0：返回上层"
 green "4：查看当前与目标版本的区别（不换核）"
-readp "请选择【0-4，回车选正式版】：" menu
-menu=${menu:-1}
-if [ "$menu" = "1" ]; then
-upcore=$(sbcorelatest)
-elif [ "$menu" = "2" ]; then
-upcore=$(sbcorelatest pre)
-elif [ "$menu" = "3" ]; then
-echo
+green "0：返回上层"
+readp "请选择【0-4，回车选正式版】：" menu || return 1
+case ${menu:-1} in
+0) sb; return;;
+1) upcore=$stable;;
+2) upcore=$preview;;
+3)
 green "可指定正式版或测试版，需有可验证的官方 SHA-256。旧版本可能缺少安全修复。"
-readp "请输入Sing-box版本号：" upcore
-elif [[ $menu == 4 ]]; then
-local compare_target
-readp "回车对比正式版，输入 pre 对比测试版，或输入版本号：" compare_target
+readp "请输入版本号（如 v1.15.0-beta.6，回车取消）：" upcore || return 1
+[[ -n $upcore && $upcore != 0 ]] || continue;;
+4)
+readp "回车对比正式版，输入 pre 对比测试版，或输入版本号（0 返回）：" compare_target || return 1
 case "$compare_target" in
-    "") compare_target=$(sbcorelatest);;
-    pre) compare_target=$(sbcorelatest pre);;
+    0) continue;;
+    ""|1) compare_target=$stable;;
+    pre|2) compare_target=$preview;;
 esac
-sbcorecompare "$inscore" "${compare_target#v}"
-readp "回车返回内核菜单" compare_target
-upsbcroe; return
-else
-sb
+sbcorecompare "$inscore" "${compare_target#[vV]}"
+continue;;
+*) red "请输入 0 至 4"; continue;;
+esac
+upcore=${upcore#[vV]}
+target_key=$(sbcorekey "$upcore") || { red "版本格式不正确，例如 1.14.11 或 1.15.0-beta.6"; continue; }
+green "当前 ${inscore:-未知} → 目标 $upcore"
+if [[ ( $inscore == 1.10.* && $upcore != 1.10.* ) || ( $inscore != 1.10.* && $upcore == 1.10.* ) ]]; then
+yellow "跨越 1.10 配置边界，换核将切换配置模板。"
 fi
-upcore=${upcore#v}
-if sbcorevalid "$upcore"; then
-green "开始下载并更新Sing-box内核 $upcore ……请稍等"
-local bin config oldnh stage=""
 if [[ $inscore == *-* && $upcore != *-* ]]; then yellow "将由测试版切换到正式版，测试版专属配置可能不兼容。"; fi
-bin=$(sbcorefetch "$upcore") || { yellow "当前内核未做任何改动"; sleep 2; upsbcroe; return; }
+if [[ $current_key == "$target_key" ]]; then
+readp "已是该版本，是否重新安装并重启服务？[y/N] " answer || return 1
+[[ $answer =~ ^([yY]|[yY][eE][sS])$ ]] || continue
+elif [[ $current_key > $target_key ]]; then
+readp "将降级，可能缺少安全修复或不兼容当前配置，继续？[y/N] " answer || return 1
+[[ $answer =~ ^([yY]|[yY][eE][sS])$ ]] || continue
+fi
+green "开始下载并更新 Sing-box 内核 $upcore ……请稍等"
+local bin config oldnh stage=""
+bin=$(sbcorefetch "$upcore") || { yellow "当前内核未做任何改动"; sleep 2; continue; }
 config=$(sbcoreconfig "$sbnh" "$upcore")
 if command -v python3 >/dev/null && grep -q '^def warp_candidate(' /etc/s-box/sbagent.py 2>/dev/null; then
 stage=$(mktemp /etc/s-box/.warp-check.XXXXXX.json) || return 1
@@ -4791,11 +4811,11 @@ fi
 if ! (cd /root 2>/dev/null; "$bin" check -c "$config") >/dev/null 2>&1; then
 [[ -z $stage ]] || rm -f -- "$stage"
 rm -rf "${bin%/*/*}"
-red "Sing-box $upcore 与当前配置不兼容（sing-box check 失败），当前内核未做任何改动" && sleep 2 && upsbcroe; return
+red "Sing-box $upcore 与当前配置不兼容（sing-box check 失败），当前内核未做任何改动" && sleep 2; continue
 fi
 oldnh=$sbnh
 cp -f /etc/s-box/sb.json /etc/s-box/sb.json.bak || { [[ -z $stage ]] || rm -f -- "$stage"; red "配置备份失败，已取消换核"; return 1; }
-sbcoreinstall "$bin" || { [[ -z $stage ]] || rm -f -- "$stage"; red "替换内核失败，当前内核未做任何改动" && upsbcroe; return; }
+sbcoreinstall "$bin" || { [[ -z $stage ]] || rm -f -- "$stage"; red "替换内核失败，当前内核未做任何改动" ; continue; }
 sbnh=$(/etc/s-box/sing-box version 2>/dev/null | awk '/version/{print $NF}' 2>/dev/null | cut -d '.' -f 1,2)
 sbgeodb fg
 if [[ $config != /etc/s-box/sb.json ]] && ! cp "$config" /etc/s-box/sb.json; then
@@ -4822,9 +4842,8 @@ fi
 rm -f /etc/s-box/sb.json.bak
 sbshare > /dev/null 2>&1
 blue "成功升级/切换 Sing-box 内核版本：$(/etc/s-box/sing-box version | awk '/version/{print $NF}')（原内核保留为 /etc/s-box/sing-box.bak）" && sleep 3 && sb
-else
-red "版本号检测出错或格式不正确：$upcore，请重试" && upsbcroe
-fi
+return
+done
 }
 
 unins(){

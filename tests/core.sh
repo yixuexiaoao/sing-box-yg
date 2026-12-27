@@ -1,7 +1,7 @@
 #!/bin/bash
 # Sing-box 内核下载/校验/替换测试：从 sb.sh 提取真实函数，用本地假压缩包（file://）代替 GitHub（bash tests/core.sh）
 cd "$(dirname "$0")/.." || exit 1
-source <(sed -n '/^yellow(){/p;/^blue(){/p;/^red(){/p;/^green(){/p' sb.sh; sed -n '/^sbcorecompare(){/,/^}/p;/^sbcoreconfig(){/,/^}/p;/^sbcorevalid(){/,/^}/p;/^sbcorelatest(){/,/^}/p;/^sbcorefetch(){/,/^}/p;/^sbcoreinstall(){/,/^}/p;/^v4v6_start(){/,/^}/p;/^v4v6_collect(){/,/^}/p;/^warpcheck(){/,/^}/p' sb.sh)
+source <(sed -n '/^yellow(){/p;/^blue(){/p;/^red(){/p;/^green(){/p' sb.sh; sed -n '/^sbcorekey(){/,/^}/p;/^upsbcroe(){/,/^}/p;/^sbcorecompare(){/,/^}/p;/^sbcoreconfig(){/,/^}/p;/^sbcorevalid(){/,/^}/p;/^sbcorelatest(){/,/^}/p;/^sbcorefetch(){/,/^}/p;/^sbcoreinstall(){/,/^}/p;/^v4v6_start(){/,/^}/p;/^v4v6_collect(){/,/^}/p;/^warpcheck(){/,/^}/p' sb.sh)
 export LANG=en_US.UTF-8
 fails=0; t(){ if [[ "$2" == "$3" ]]; then echo "PASS $1"; else echo "FAIL $1: got [$2] want [$3]"; fails=$((fails+1)); fi; }
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
@@ -16,6 +16,23 @@ T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
   [[ -z $sbv46d ]]
 )
 t "unsafe temporary paths rejected" "$?" 0
+(
+  sbactive(){ inscore=1.15.0-beta.6; }
+  lapre(){ :; }
+  sbcorelatest(){ if [[ $1 == pre ]]; then echo 1.15.0-beta.6; else echo 1.14.11; fi; }
+  readp(){ read -r "$2"; }
+  sb(){ :; }
+  sbcorefetch(){ echo "$1" >> "$T/menu-download"; return 1; }
+  sleep(){ :; }
+  upsbcroe </dev/null >/dev/null
+  upsbcroe <<< $'1\n\n2\nn\n3\n\n0' >/dev/null
+  [[ ! -f "$T/menu-download" ]] || exit 1
+  upsbcroe <<< $'3\nV1.15.0-beta.10\n1\ny\n2\ny\n0' >/dev/null
+  [[ $(cat "$T/menu-download") == $'1.15.0-beta.10\n1.14.11\n1.15.0-beta.6' ]]
+)
+t "cancel, downgrade and reinstall" "$?" 0
+[[ $(sbcorekey 1.15.0-rc.9) < $(sbcorekey 1.15.0) && $(sbcorekey 1.15.0-beta.10) > $(sbcorekey 1.15.0-beta.9) ]]
+t "release ordering" "$?" 0
 cpu=amd64
 SBCORE_DIR="$T/sbox"; mkdir -p "$SBCORE_DIR"
 REL="$T/rel"; SBCORE_URL="file://$REL"
