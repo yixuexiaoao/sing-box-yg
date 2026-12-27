@@ -1,7 +1,8 @@
 #!/bin/bash
 export LANG=en_US.UTF-8
 # 修改 crontab 用的临时文件：随机文件名，避免固定路径 /tmp/crontab.tmp 被本地用户预先放置符号链接
-sbcron=$(mktemp /tmp/sbcron.XXXXXXXX 2>/dev/null || mktemp)
+sbcron=$(mktemp /tmp/sbcron.XXXXXXXX 2>/dev/null || mktemp) || { echo "无法创建安全临时文件" >&2; exit 1; }
+sbpre= sbv46d= sbv46p=
 trap 'rm -f "$sbcron"' EXIT
 # 返回主菜单：用新脚本替换当前进程（而不是启动子进程）。
 # 原先 `sb` 会启动一个子进程，在主菜单按 0 退出后又回到父进程，继续执行调用处后面的代码（如「按回车键返回」）
@@ -202,14 +203,14 @@ echo other
 }
 # 本机IP/地区的4个查询并行执行；v4v6_start 可提前在后台启动，v4v6_collect 取结果
 v4v6_start(){
-sbv46d=$(mktemp -d 2>/dev/null) || { sbv46d=/tmp/sbv4v6.$$; mkdir -p "$sbv46d"; }
+sbv46d=$(mktemp -d 2>/dev/null) || { echo "无法创建 IP 查询临时目录" >&2; return 1; }
 sbpubip 4 > "$sbv46d/v4" 2>/dev/null & sbv46p="$!"
 sbpubip 6 > "$sbv46d/v6" 2>/dev/null & sbv46p="$sbv46p $!"
 curl -s4m5 https://ip.fm > "$sbv46d/d4" 2>/dev/null & sbv46p="$sbv46p $!"
 curl -s6m5 https://ip.fm > "$sbv46d/d6" 2>/dev/null & sbv46p="$sbv46p $!"
 }
 v4v6_collect(){
-[[ -n $sbv46d ]] || v4v6_start
+[[ -n $sbv46d ]] || v4v6_start || return 1
 wait $sbv46p 2>/dev/null
 v4=$(cat "$sbv46d/v4" 2>/dev/null)
 v6=$(cat "$sbv46d/v6" 2>/dev/null)
@@ -220,14 +221,14 @@ sbv46d= sbv46p=
 v4v6done=1
 }
 v4v6(){
-v4v6_start
+v4v6_start || return 1
 v4v6_collect
 }
 # IPv4/IPv6 两个查询同时进行（原先依次最多各等5秒）；安装过程中已检测过时（sbwarpok）不再重复
 warpcheck(){
 [[ -n $sbwarpok ]] && return 0
 local f
-f=$(mktemp 2>/dev/null) || f=/tmp/sbwarp.$$
+f=$(mktemp 2>/dev/null) || { echo "无法创建 WARP 查询临时文件" >&2; return 1; }
 curl -s6m5 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep warp | cut -d= -f2 > "$f" &
 wgcfv4=$(curl -s4m5 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep warp | cut -d= -f2)
 wait $! 2>/dev/null
@@ -5467,7 +5468,7 @@ exit 0
 fi
 
 # 主菜单需要的网络查询同时在后台进行，避免依次等待
-sbpre=$(mktemp -d 2>/dev/null) || { sbpre=/tmp/sbpre.$$; mkdir -p "$sbpre"; }
+sbpre=$(mktemp -d 2>/dev/null) || { echo "无法创建菜单临时目录" >&2; exit 1; }
 curl -q --proto-redir '=https' -sL --max-time 5 ${sbrepo}/version > "$sbpre/ver" 2>/dev/null & sbpp1=$!
 curl -Ls --max-time 3 https://data.jsdelivr.com/v1/package/gh/SagerNet/sing-box > "$sbpre/jsd" 2>/dev/null & sbpp2=$!
 v4v6_start
@@ -5541,6 +5542,7 @@ fi
 wait $sbpp2 2>/dev/null
 lapre "$sbpre/jsd"
 rm -rf "$sbpre"
+sbpre=
 if [ -f '/etc/s-box/sb.json' ]; then
 if [[ $inscore =~ ^[0-9.]+$ ]]; then
 if [ "${inscore}" = "${latcore}" ]; then
