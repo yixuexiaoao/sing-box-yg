@@ -46,7 +46,7 @@ try:
 except ImportError:  # 极少数精简系统的 python3 不带 sqlite3，流量统计不可用
     sqlite3 = None
 
-VERSION = "1.5.6"
+VERSION = "1.5.7"
 START_TS = time.time()  # 进程启动时间：重启后拒绝启动前签发的请求（内存中的 nonce 表已清空，防止重放）
 UPDATE_BASE = os.environ.get("SB_UPDATE_BASE", "https://raw.githubusercontent.com/yixuexiaoao/sing-box-yg/main")
 SB_SCRIPT = os.environ.get("SB_SCRIPT", "/usr/bin/sb")
@@ -76,6 +76,14 @@ PROTO_NAMES = {"vless": "Vless-reality", "vmess": "Vmess-ws", "hysteria2": "Hyst
 
 
 # ---------------------------------------------------------------- 工具函数
+class ApiInputError(ValueError):
+    """仅用于可公开的参数提示，禁止拼接请求原文。"""
+
+
+class ApiOperationError(RuntimeError):
+    """可进入 API 响应和审计日志的业务提示。"""
+
+
 class StateLock(object):
     """同一进程可重入，并与其它 sbagent CLI/cron 进程互斥。"""
     def __init__(self):
@@ -747,9 +755,9 @@ def log_policy(p=None):
         pol["compress"] = bool(pol["compress"]) if not isinstance(pol["compress"], str) else pol["compress"] in ("1", "true")
         pol["retain_days"] = int(pol["retain_days"])
         if not (1 <= pol["max_mb"] <= 500 and 0 <= pol["keep"] <= 100 and 0 <= pol["retain_days"] <= 3650):
-            raise ValueError("单文件上限需 1~500MB，归档份数 0~100，保留天数 0~3650")
+            raise ApiInputError("单文件上限需 1~500MB，归档份数 0~100，保留天数 0~3650")
         if pol["max_mb"] * (pol["keep"] + 1) > 2048:
-            raise ValueError("日志总量（单文件上限 ×（归档份数+1））不能超过 2048MB，防止占满磁盘")
+            raise ApiInputError("日志总量（单文件上限 ×（归档份数+1））不能超过 2048MB，防止占满磁盘")
         write(LOG_POLICY_CONF, json.dumps(pol))
         rotate()
     return pol
@@ -819,7 +827,7 @@ def parse_when(v, default=None):
             return time.mktime(time.strptime(s, fmt))
         except ValueError:
             pass
-    raise ValueError("时间格式错误：%s（应为 YYYY-MM-DD 或 YYYY-MM-DD HH:MM）" % v)
+    raise ApiInputError("时间格式错误（应为 YYYY-MM-DD 或 YYYY-MM-DD HH:MM）")
 
 
 @serialized
@@ -830,7 +838,7 @@ def prune_log(p):
     if p.get("days") not in (None, ""):
         end = time.time() - float(p["days"]) * 86400
     if end is None:
-        raise ValueError("请指定结束时间 end 或保留天数 days")
+        raise ApiInputError("请指定结束时间 end 或保留天数 days")
     lo = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(start)).encode()
     hi = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(end)).encode()
     removed = files = 0
@@ -931,14 +939,14 @@ def subscription_path(token):
     """订阅令牌只能指向网页根目录中的普通单段目录。"""
     if (not token or token in (".", "..") or "/" in token or "\\" in token or
             any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in token)):
-        raise ValueError("订阅路径异常，请先卸载并重新配置本地订阅")
+        raise ApiInputError("订阅路径异常，请先卸载并重新配置本地订阅")
     root = os.path.abspath(WEB_DIR)
     path = os.path.join(root, token)
     if (os.path.islink(root) or os.path.islink(path) or
             (os.path.lexists(root) and not os.path.isdir(root)) or
             os.path.dirname(os.path.realpath(path)) != os.path.realpath(root) or
             (os.path.lexists(path) and not os.path.isdir(path))):
-        raise ValueError("订阅目录异常，请先卸载并重新配置本地订阅")
+        raise ApiInputError("订阅目录异常，请先卸载并重新配置本地订阅")
     return path
 
 
@@ -990,7 +998,7 @@ def parse_items(items):
         s |= {"uuid", "path", "reality", "subtoken"}
     s &= set(RESET_ITEMS)
     if not s:
-        raise ValueError("未指定重置项目：uuid,path,reality,ports,subtoken,all,full")
+        raise ApiInputError("未指定重置项目：uuid,path,reality,ports,subtoken,all,full")
     return s
 
 
@@ -1011,7 +1019,7 @@ def free_port(exclude):
         p = 10000 + secrets.randbelow(55536)
         if p not in exclude and not port_in_use(p):
             return p
-    raise RuntimeError("找不到可用端口")
+    raise ApiOperationError("找不到可用端口")
 
 
 def gen_reality():
@@ -1019,7 +1027,7 @@ def gen_reality():
     priv = re.search(r"PrivateKey:\s*(\S+)", out)
     pub = re.search(r"PublicKey:\s*(\S+)", out)
     if rc != 0 or not priv or not pub:
-        raise RuntimeError("生成Reality密钥失败：" + out[:200])
+        raise ApiOperationError("生成Reality密钥失败")
     return priv.group(1).strip('"'), pub.group(1).strip('"')
 
 
@@ -1115,7 +1123,7 @@ def do_reset(items, regen=True):
         newtok = secrets.token_hex(16)
         new_subdir = subscription_path(newtok)
         if os.path.lexists(new_subdir):
-            raise RuntimeError("新订阅目录已存在，请重试")
+            raise ApiOperationError("新订阅目录已存在，请重试")
 
     # 写入前备份，写入后用 sing-box check 校验，失败则回滚
     bdir = os.path.join(SB_DIR, "backup", time.strftime("%Y%m%d-%H%M%S"))
@@ -1128,7 +1136,7 @@ def do_reset(items, regen=True):
     if not ok:
         for p in paths:
             shutil.copy2(os.path.join(bdir, os.path.basename(p)), p)
-        raise RuntimeError("新配置校验失败，已回滚：" + msg[:300])
+        raise ApiOperationError("新配置校验失败，已回滚")
     if "subtoken" in items and oldtok:
         moved_subdir = False
         try:
@@ -1199,7 +1207,7 @@ def schedule(p):
     if mode is None:
         return {"cron": cron_get(marker)}
     if mode not in ("off", "daily", "weekly"):
-        raise ValueError("mode 只能是 off/daily/weekly")
+        raise ApiInputError("mode 只能是 off/daily/weekly")
     if mode == "off":
         cron_del(marker)
     else:
@@ -1221,9 +1229,9 @@ def leak_conf(p=None):
         conf["threshold"] = int(conf["threshold"])
         conf["hours"] = float(conf["hours"])
         if conf["threshold"] < 1 or not 0 < conf["hours"] <= 720:
-            raise ValueError("阈值需≥1，统计时长需在 0~720 小时之间")
+            raise ApiInputError("阈值需≥1，统计时长需在 0~720 小时之间")
         if conf["action"] not in ("notify", "reset"):
-            raise ValueError("action 只能是 notify/reset")
+            raise ApiInputError("action 只能是 notify/reset")
         conf["items"] = ",".join(sorted(parse_items(conf.get("items") or "all")))
         write(LEAK_CONF, json.dumps(conf, ensure_ascii=False))
         marker = "sbagent.py leakcheck"
@@ -1284,7 +1292,7 @@ def traffic_conf(p=None):
     if p and "retain_days" in p:
         d = int(p["retain_days"])
         if not 1 <= d <= 3650:
-            raise ValueError("保留天数需在 1~3650 之间")
+            raise ApiInputError("保留天数需在 1~3650 之间")
         conf["retain_days"] = d
         if conf.get("port"):
             write(CLASH_CONF, json.dumps(conf), 0o600)
@@ -1352,7 +1360,7 @@ def edit_clash(text, desired, on, preserve_custom=False):
     clean = mask_trailing_commas(without_comments)
     cfg = json.loads(clean)
     if not isinstance(cfg, dict):
-        raise ValueError("配置根节点必须为对象")
+        raise ApiInputError("配置根节点必须为对象")
     root = JSON_SPACE.match(clean).end()
     fields = json_fields(clean, root)
     value = json.dumps(desired, separators=(",", ":"))
@@ -1363,7 +1371,7 @@ def edit_clash(text, desired, on, preserve_custom=False):
     experimental = cfg["experimental"]
     if not isinstance(experimental, dict):
         if on:
-            raise ValueError("experimental 必须为对象才能附加流量统计")
+            raise ApiInputError("experimental 必须为对象才能附加流量统计")
         return text
     children = json_fields(clean, start)
     if "clash_api" not in children:
@@ -1372,7 +1380,7 @@ def edit_clash(text, desired, on, preserve_custom=False):
     if desired is None or experimental["clash_api"] != desired:
         if preserve_custom:
             return text
-        raise ValueError("已有自定义 Clash API，sbagent 保留此设置")
+        raise ApiInputError("已有自定义 Clash API，sbagent 保留此设置")
     if on:
         return text
     if len(children) == 1 and text[start:end] == "{" + payload + "}":
@@ -1383,11 +1391,11 @@ def edit_clash(text, desired, on, preserve_custom=False):
 @serialized
 def set_traffic(on):
     if on and sqlite3 is None:
-        raise RuntimeError("当前 python3 缺少 sqlite3 模块，无法启用流量统计")
+        raise ApiOperationError("当前 python3 缺少 sqlite3 模块，无法启用流量统计")
     active = os.path.join(SB_DIR, "sb.json")
     paths = conf_paths()
     if on and active not in paths:
-        raise RuntimeError("未安装 Sing-box（缺少 sb.json）")
+        raise ApiOperationError("未安装 Sing-box（缺少 sb.json）")
     conf = traffic_conf()
     new_settings = on and managed_clash(conf) is None
     previous_clash = None
@@ -1425,7 +1433,7 @@ def set_traffic(on):
         if active_changed:
             ok, msg = sb_check(active)
             if not ok:
-                raise RuntimeError("配置校验失败，已回滚：" + msg[:300])
+                raise ApiOperationError("配置校验失败，已回滚")
         if new_settings:
             write(CLASH_CONF, json.dumps(conf), 0o600)
             saved_clash = True
@@ -1444,13 +1452,13 @@ def set_traffic(on):
                 else:
                     write(CLASH_CONF, previous_clash, 0o600)
         except OSError as restore:
-            raise RuntimeError("恢复流量采集配置失败，请检查服务器配置文件") from restore
+            raise ApiOperationError("恢复流量采集配置失败，请检查服务器配置文件") from restore
         if restart_attempted:
             rc, _ = svc_restart("sing-box")
-            message = str(e) + "。已恢复原配置"
+            message = "流量采集变更失败，已恢复原配置"
             if rc != 0 or not _sleep_active():
                 message += "，旧服务启动未确认"
-            raise RuntimeError(message) from e
+            raise ApiOperationError(message) from e
         raise
     return {"enabled": traffic_enabled()}
 
@@ -1493,7 +1501,7 @@ HAS_UPSERT = sqlite3 is not None and sqlite3.sqlite_version_info >= (3, 24, 0)
 def db_connect():
     global _DB_READY
     if sqlite3 is None:
-        raise RuntimeError("当前 python3 缺少 sqlite3 模块")
+        raise ApiOperationError("当前 python3 缺少 sqlite3 模块")
     if _DB_READY and not os.path.exists(TRAFFIC_DB):
         _DB_READY = False  # 数据库文件被删除后需要重建表
     con = sqlite3.connect(TRAFFIC_DB, timeout=15)
@@ -1873,7 +1881,7 @@ def traffic_range(p):
     else:
         start = parse_when(p.get("start"), end - 86400)
     if start >= end:
-        raise ValueError("开始时间需早于结束时间")
+        raise ApiInputError("开始时间需早于结束时间")
     return int(start // 3600 * 3600), end
 
 
@@ -1971,7 +1979,7 @@ def purge_traffic(p):
     else:
         start, end = parse_when(p.get("start"), 0), parse_when(p.get("end"))
         if end is None:
-            raise ValueError("请指定结束时间 end 或保留天数 days")
+            raise ApiInputError("请指定结束时间 end 或保留天数 days")
     if not os.path.exists(TRAFFIC_DB):
         return {"removed": 0}
     con = db_connect()
@@ -2006,7 +2014,7 @@ class UpdateRedirect(urllib.request.HTTPRedirectHandler):
     """升级源可以跳转到 HTTPS 下载站，但不得降级传输。"""
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if urlsplit(newurl).scheme != "https":
-            raise ValueError("升级下载拒绝非 HTTPS 重定向")
+            raise ApiInputError("升级下载拒绝非 HTTPS 重定向")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -2014,28 +2022,32 @@ def http_get(url, limit=8 * 1024 * 1024):
     source = urlsplit(url)
     local = source.scheme == "http" and source.hostname in ("127.0.0.1", "::1", "localhost")
     if source.scheme != "https" and not local:
-        raise ValueError("升级下载需要 HTTPS，仅本机回环地址可使用 HTTP")
+        raise ApiInputError("升级下载需要 HTTPS，仅本机回环地址可使用 HTTP")
     opener = urllib.request.build_opener(UpdateRedirect())
     req = urllib.request.Request(url, headers={"User-Agent": "sbagent/" + VERSION})
     for attempt in range(3):
         try:
             with opener.open(req, timeout=30) as r:
+                if r.status != 200 or r.headers.get("Content-Range") is not None:
+                    raise ApiOperationError("升级下载未返回完整文件")
+                size = r.headers.get("Content-Length")
                 data = r.read(limit + 1)
+                if size is not None and (not re.fullmatch(r"[0-9]{1,20}", size) or int(size) != len(data)):
+                    raise ApiOperationError("升级下载长度校验失败")
             break
         except urllib.error.HTTPError as e:
             e.close()
             if e.code not in (429, 502, 503, 504):
                 raise
             if attempt == 2:
-                raise RuntimeError("下载源暂时繁忙（HTTP %d，已尝试 3 次）：%s" %
-                                   (e.code, urlsplit(url).hostname)) from e
+                raise ApiOperationError("下载源暂时繁忙（HTTP %d，已尝试 3 次）" % e.code) from e
             delay = 2 ** attempt + secrets.randbelow(1000) / 1000
             retry_after = e.headers.get("Retry-After", "") if e.headers else ""
             if re.fullmatch(r"[0-9]{1,5}", retry_after):
                 delay = min(5, int(retry_after))
             time.sleep(delay)
     if len(data) > limit:
-        raise RuntimeError("下载内容过大：" + url)
+        raise ApiOperationError("升级下载内容过大")
     return data
 
 
@@ -2045,14 +2057,17 @@ def script_version():
 
 def first_version(text):
     line = (text.splitlines() or [""])[0]
-    return line.split("更新内容")[0].strip()
+    version = line.split("更新内容")[0].strip()
+    if not re.fullmatch(r"v[0-9]+(?:\.[0-9]+){1,3}", version):
+        raise ApiOperationError("脚本发布版本格式错误，未更新")
+    return version
 
 
 def check_script(data):
     if not data.startswith(b"#!/bin/bash") or b"sbrepo=" not in data:
-        raise RuntimeError("下载的 sb.sh 内容异常")
+        raise ApiOperationError("下载的 sb.sh 内容异常")
     if not has("bash"):
-        raise RuntimeError("缺少 Bash，无法校验升级脚本语法")
+        raise ApiOperationError("缺少 Bash，无法校验升级脚本语法")
     tmp = os.path.join(SB_DIR, ".sb.sh.check")
     with open(tmp, "wb") as f:
         f.write(data)
@@ -2061,16 +2076,24 @@ def check_script(data):
     finally:
         os.remove(tmp)
     if rc != 0:
-        raise RuntimeError("下载的 sb.sh 语法校验失败：" + out[:200])
+        raise ApiOperationError("下载的 sb.sh 语法校验失败")
 
 
 def check_agent(data):
     text = data.decode("utf-8")
-    m = re.search(r'^VERSION = "([^"]+)"', text, re.M)
-    if not m or "def serve(" not in text:
-        raise RuntimeError("下载的 sbagent.py 内容异常")
-    compile(text, "sbagent.py", "exec")
-    return m.group(1)
+    import ast
+    tree = ast.parse(text, "sbagent.py")
+    functions = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+    versions = [node.value for node in tree.body if isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "VERSION" for t in node.targets)]
+    version = getattr(versions[0], "value", None) if len(versions) == 1 else None
+    if len(versions) == 1 and sys.version_info < (3, 8):
+        version = getattr(versions[0], "s", None)
+    if (not {"serve", "main"} <= functions or not isinstance(version, str)
+            or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", version)):
+        raise ApiOperationError("下载的 sbagent.py 内容异常")
+    compile(tree, "sbagent.py", "exec")
+    return version
 
 
 def upgrade_current(bdir):
@@ -2084,7 +2107,7 @@ def restore_upgrade(bdir):
         return False
     manifest = load_json(os.path.join(bdir, "upgrade.json"))
     if not manifest or not isinstance(manifest.get("files"), list):
-        raise RuntimeError("升级备份清单缺失，请检查备份目录")
+        raise ApiOperationError("升级备份清单缺失，请检查备份目录")
     for item in manifest["files"]:
         if item["existed"]:
             atomic_copy(os.path.join(bdir, item["backup"]), item["path"])
@@ -2137,10 +2160,10 @@ def restart_detached(bdir):
     command = [sys.executable, "-c", code, os.path.join(bdir, "sbagent.py"), os.path.abspath(bdir), os.path.abspath(SB_DIR)]
     if not is_alpine():
         if not has("systemd-run"):
-            raise RuntimeError("缺少 systemd-run，无法启动独立升级看护")
+            raise ApiOperationError("缺少 systemd-run，无法启动独立升级看护")
         rc, _ = runs(["systemd-run", "--unit", "sbagent-" + os.path.basename(bdir)] + command)
         if rc != 0:
-            raise RuntimeError("独立升级看护启动失败")
+            raise ApiOperationError("独立升级看护启动失败")
         return True
     subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
@@ -2150,18 +2173,18 @@ def restart_detached(bdir):
 @serialized
 def do_upgrade(p=None):
     if not UPGRADE_LOCK.acquire(False):
-        raise RuntimeError("已有升级正在进行")
+        raise ApiOperationError("已有升级正在进行")
     try:
         sb_src = http_get(UPDATE_BASE + "/sb.sh")
         ag_src = http_get(UPDATE_BASE + "/sbagent.py")
-        ver_txt = http_get(UPDATE_BASE + "/version").decode("utf-8", "replace")
+        ver_txt = http_get(UPDATE_BASE + "/version").decode("utf-8-sig")
         check_script(sb_src)
         new_agent = check_agent(ag_src)
         new_script = first_version(ver_txt)
         old = {"script": script_version(), "agent": VERSION}
         me = os.path.abspath(__file__)
         if not os.path.isfile(me):
-            raise RuntimeError("当前 agent 文件缺失，无法创建可靠的升级备份")
+            raise ApiOperationError("当前 agent 文件缺失，无法创建可靠的升级备份")
         backup_root = os.path.abspath(os.path.join(SB_DIR, "backup"))
         os.makedirs(backup_root, exist_ok=True)
         bdir = tempfile.mkdtemp(prefix="upgrade-" + time.strftime("%Y%m%d-%H%M%S") + "-", dir=backup_root)
@@ -2302,7 +2325,7 @@ def core_digest(version, cpu, asset):
                 digest = item.get("digest")
                 if isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
                     return digest[7:]
-    raise RuntimeError("无法取得 Sing-box %s 官方发布的 SHA-256" % version)
+    raise ApiOperationError("无法取得 Sing-box 官方发布的 SHA-256")
 
 
 def _core_installed():
@@ -2366,18 +2389,21 @@ def atomic_copy(src, dest):
 @serialized
 def do_core_upgrade(p=None):
     p = p or {}
-    want = str(p.get("version") or "latest").strip()
+    want = p.get("version", "latest")
+    if not isinstance(want, str):
+        raise ApiInputError("内核版本格式错误")
+    want = want.strip()
     if want in ("latest", "prerelease"):
         want = core_versions().get(want) or ""
     if want.startswith("v"):
         want = want[1:]
     if not core_version_allowed(want):
-        raise ValueError("内核版本格式错误：%s（例：1.14.9 或 1.15.0-beta.1）" % want)
+        raise ApiInputError("内核版本格式错误（例：1.14.9 或 1.15.0-beta.1）")
     cpu = core_arch()
     if not cpu:
-        raise RuntimeError("不支持的 CPU 架构，无法自动升级内核")
+        raise ApiOperationError("不支持的 CPU 架构，无法自动升级内核")
     if not CORE_LOCK.acquire(False):
-        raise RuntimeError("已有内核升级正在进行")
+        raise ApiOperationError("已有内核升级正在进行")
     try:
         old = _core_installed()
         if old == want and not p.get("force"):
@@ -2387,13 +2413,13 @@ def do_core_upgrade(p=None):
         digest = core_digest(want, cpu, asset)
         data = http_get("%s/v%s/%s" % (CORE_RELEASE, want, asset), 80 * 1024 * 1024)
         if not hmac.compare_digest(hashlib.sha256(data).hexdigest(), digest):
-            raise RuntimeError("Sing-box %s 内核压缩包 SHA-256 不符" % want)
+            raise ApiOperationError("Sing-box %s 内核压缩包 SHA-256 不符" % want)
         import tarfile
         import io as _io
         with tarfile.open(fileobj=_io.BytesIO(data), mode="r:gz") as tf:
             member = tf.getmember(name + "/sing-box")  # 只读取这一个文件，不解压其它内容
             if not member.isfile():
-                raise RuntimeError("压缩包内容异常")
+                raise ApiOperationError("压缩包内容异常")
             binary = tf.extractfile(member).read()
         active_cfg = os.path.join(SB_DIR, "sb.json")
         cfg = core_upgrade_config(old, want)
@@ -2406,14 +2432,14 @@ def do_core_upgrade(p=None):
             os.chmod(new_bin, 0o755)
             rc, out = runs([new_bin, "version"])
             if rc != 0 or ("sing-box version " + want) not in out.splitlines():
-                raise RuntimeError("新内核无法运行或版本不符：" + out[:200])
+                raise ApiOperationError("新内核无法运行或版本不符")
             if candidate is not None:
                 fd, staged_cfg = tempfile.mkstemp(dir=SB_DIR, suffix=".json")
                 with os.fdopen(fd, "wb") as f:
                     f.write(candidate)
             rc, out = runs([new_bin, "check", "-c", staged_cfg or cfg])
             if rc != 0:
-                raise RuntimeError("新内核不兼容当前配置（sing-box check 失败），未做任何改动：" + out[:300])
+                raise ApiOperationError("新内核不兼容当前配置（sing-box check 失败），未做任何改动")
             backup_root = os.path.join(SB_DIR, "backup")
             os.makedirs(backup_root, exist_ok=True)
             bdir = tempfile.mkdtemp(prefix="core-" + time.strftime("%Y%m%d-%H%M%S") + "-", dir=backup_root)
@@ -2435,21 +2461,21 @@ def do_core_upgrade(p=None):
                 config_changed = True
             rc, msg = svc_restart("sing-box")
             if rc != 0:
-                raise RuntimeError("重启失败：" + msg[:200])
+                raise ApiOperationError("重启失败")
             if not all(_sleep_active() for _ in range(3)):
-                raise RuntimeError("启动后未能稳定运行")
+                raise ApiOperationError("启动后未能稳定运行")
         except Exception as e:
             try:
                 atomic_copy(os.path.join(bdir, "sing-box"), SB_BIN)
                 if config_changed:
                     atomic_copy(os.path.join(bdir, "sb.json"), active_cfg)
             except OSError as restore:
-                raise RuntimeError("恢复旧内核文件失败，备份保留在 %s" % bdir) from restore
+                raise ApiOperationError("恢复旧内核文件失败，备份已保留，请在 VPS 检查") from restore
             rc, _ = svc_restart("sing-box")
-            message = "新内核 %s 失败，已恢复为 %s：%s" % (want, old or "旧内核文件", str(e)[:250])
+            message = "新内核 %s 失败，已恢复为 %s" % (want, old if core_version_allowed(old) else "旧内核文件")
             if rc != 0 or not svc_active("sing-box"):
                 message += "。旧服务重启未确认，请检查 sing-box 日志"
-            raise RuntimeError(message) from e
+            raise ApiOperationError(message) from e
         _keep_backups(backup_root, 10)
         if config_changed:  # 跨越 1.10 兼容模板边界后更新节点分享链接
             share_cmd = os.environ.get("SB_SHARE_CMD")
@@ -2675,7 +2701,7 @@ ACTIONS = {
     "rawlog": ("read", raw_log),
     "leakcheck": ("read", lambda p: leak_check(False)),
     "traffic": ("read", query_traffic),
-    "apilog": ("read", lambda p: api_log_read(p)),
+    "apilog": ("read", lambda p: api_log_public(p)),
     "links": ("links", get_links),
     "reset": ("manage", lambda p: do_reset(p.get("items") or "all")),
     "restart": ("manage", lambda p: {"rc": svc_restart("sing-box")[0], "active": svc_active("sing-box")}),
@@ -2699,6 +2725,14 @@ PERMS = ("read", "links", "manage")
 ALL_PERMS = PERMS + ("upgrade",)
 
 
+def validate_api_auth(conf):
+    if not isinstance(conf.get("token"), str) or not conf["token"].strip():
+        raise ValueError("API Token 为空或格式无效")
+    allow = conf.get("allow", [])
+    if not isinstance(allow, list) or not all(isinstance(net, str) for net in allow):
+        raise ValueError("API 白名单配置无效")
+
+
 def api_permissions(conf):
     """兼容缺少权限字段的旧配置，显式空列表保持禁用权限。"""
     perms = conf.get("perms", PERMS)
@@ -2714,33 +2748,35 @@ def params_rev():
         fid = _file_id(os.path.join(SB_DIR, fn))
         h.update(repr(fid[2:] if fid else None).encode())
     return h.hexdigest()[:16]
-MUTATING = {"reset", "restart", "logon", "logoff", "trafficon", "trafficoff", "trafficpurge", "logprune", "clearlog", "upgrade", "coreupgrade", "logpolicy", "schedule", "leakconf", "trafficconf"}
+MUTATING = {name for name, (perm, _) in ACTIONS.items() if perm in ("manage", "upgrade")}
 QUIET = {"ping", "status", "logs", "stats", "peers", "rawlog", "traffic", "apilog"}  # 高频只读动作不写审计日志
 API_LOG_LOCK = threading.Lock()
 API_LOG_MAX_BYTES = 2 * 1024 * 1024
 
 
-def audit_value(value):
-    if isinstance(value, str):
-        return value[:200]
-    if isinstance(value, (bool, int)) or isinstance(value, float) and math.isfinite(value):
-        return value
-    return None
+def audit_params(action, params):
+    """只保留操作所需的枚举和时间范围，不保存任意文本。"""
+    result = {}
+    if action in ("reset", "schedule") and "items" in params:
+        try:
+            result["items"] = sorted(parse_items(params["items"]))
+        except (TypeError, ValueError):
+            pass
+    if action == "schedule" and params.get("mode") in ("off", "daily", "weekly"):
+        result["mode"] = params["mode"]
+    if action in ("logprune", "trafficpurge"):
+        return {k: params[k] for k in ("start", "end", "days") if k in params
+                and re.fullmatch(r"[0-9 :.-]{1,24}", str(params[k]))}
+    return result
 
 
 def api_log(entry):
-    record = {"time": fmt_ts(time.time()), "ip": str(entry.get("ip", ""))[:64],
+    record = {"schema": 2, "time": fmt_ts(time.time()), "ip": str(entry.get("ip", ""))[:64],
               "action": str(entry.get("action", ""))[:64], "ok": bool(entry.get("ok")),
               "error": str(entry.get("error", ""))[:200]}
     params = entry.get("params")
     if isinstance(params, dict):
-        record["params"] = {}
-        for key in ("items", "mode", "start", "end", "days"):
-            if key in params:
-                value = params[key]
-                values = value[:16] if isinstance(value, list) else [value]
-                clean = [audit_value(v) for v in values]
-                record["params"][key] = clean if isinstance(value, list) else clean[0]
+        record["params"] = audit_params(record["action"], params)
     line = (json.dumps(record) + "\n").encode("ascii")
     try:
         with API_LOG_LOCK:
@@ -2761,6 +2797,19 @@ def api_log_read(p):
         data = b""
     lines = collections.deque(data.decode("utf-8", "replace").splitlines(), maxlen=n)
     return {"entries": [e for e in (load_json_str(l) for l in reversed(lines)) if isinstance(e, dict)]}
+
+
+def api_log_public(p):
+    """旧日志在本机保留，远程查看时去除未经筛选的参数和异常原文。"""
+    result = api_log_read(p)
+    for entry in result["entries"]:
+        if entry.pop("schema", None) != 2:
+            entry.pop("params", None)
+            if not isinstance(entry.get("action"), str) or (entry["action"] not in ACTIONS and entry["action"] != "-"):
+                entry["action"] = "unknown"
+            if entry.get("error"):
+                entry["error"] = "历史错误，详情请在 VPS 查看"
+    return result
 
 
 def parse_nets(nets):
@@ -2809,10 +2858,11 @@ class Api(object):
 
     def __init__(self, conf):
         self.conf = conf
+        validate_api_auth(conf)
         self.keys = derive_keys(conf["token"])
         self.path = conf.get("path") or "/api"
         self.perms = set(api_permissions(conf))
-        self.allow = list(conf.get("allow") or [])
+        self.allow = list(conf.get("allow", []))
         self._nets = (None, [])  # (对应的 allow 列表, 预解析的网段)：避免每个请求重复解析白名单
         self.reset_interval = int(conf.get("reset_interval", 600))
         self.nonces = collections.OrderedDict()  # nonce -> 收到时间，按插入顺序即时间顺序
@@ -2895,11 +2945,11 @@ class Api(object):
         params = params if isinstance(params, dict) else {}
         try:
             spec = ACTIONS.get(action)
-            if spec is None:
-                raise ValueError("未知操作")
+            if spec is None or (spec[0] not in ALL_PERMS and action != "ping"):
+                raise ApiInputError("未知操作")
             need, fn = spec
             if need and need not in self.perms:
-                raise PermissionError("权限不足：此 Token 未授予 %s 权限（在 VPS 上运行 sb 选 19 修改）" % need)
+                raise ApiInputError("权限不足：此 Token 未授予 %s 权限（在 VPS 上运行 sb 选 19 修改）" % need)
             if action in MUTATING:
                 with STATE_LOCK:
                     if action == "reset":
@@ -2907,18 +2957,24 @@ class Api(object):
                         left = self.reset_interval - (time.time() - time.mktime(
                             time.strptime(last["time"], "%Y-%m-%d %H:%M:%S"))) if last else 0
                         if left > 0:
-                            raise RuntimeError("重置过于频繁，请 %d 秒后再试（防止被滥用）" % left)
+                            raise ApiOperationError("重置过于频繁，请 %d 秒后再试（防止被滥用）" % left)
                     data = fn(params)
             else:
                 data = fn(params)
             if action == "reset" and "links" not in self.perms and isinstance(data, dict):
-                data = {k: v for k, v in data.items() if k not in ("links", "subs")}
+                data = {k: data[k] for k in ("items", "active", "rev", "changed") if k in data}
                 data["changed"] = {k: True for k in data.get("changed", {})}
             resp = {"ok": True, "data": data}
-        except Exception as e:  # 业务错误加密返回给面板
+        except (ApiInputError, ApiOperationError) as e:
             resp = {"ok": False, "error": str(e)}
+        except urllib.error.URLError:
+            resp = {"ok": False, "error": "网络请求失败，请检查 VPS 到下载源的连接"}
+        except (ValueError, TypeError):
+            resp = {"ok": False, "error": "参数或配置格式错误，请检查输入和 VPS 配置"}
+        except Exception:
+            resp = {"ok": False, "error": "操作失败，请在 VPS 检查服务和配置"}
         if action not in QUIET or not resp["ok"]:
-            api_log({"ip": ip, "action": action, "ok": resp["ok"], "error": resp.get("error", "")[:200],
+            api_log({"ip": ip, "action": action if action in ACTIONS else "unknown", "ok": resp["ok"], "error": resp.get("error", "")[:200],
                      "params": {k: v for k, v in params.items() if k in ("items", "mode", "start", "end", "days")}})
         resp.update(rn=nonce, ts=int(time.time()))
         return json.dumps(seal(resp, self.keys)).encode()
@@ -2990,9 +3046,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
+        try:
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True
 
     def do_GET(self):
         self.reply(404, b"<html><body><h1>404 Not Found</h1></body></html>")
@@ -3288,6 +3347,7 @@ def api_diagnose():
         port = int(conf["port"])
         if not 1 <= port <= 65535:
             raise ValueError("port")
+        validate_api_auth(conf)
         perms = api_permissions(conf)
         add("API配置", "pass", "已读取有效配置", "在面板保存对应对接信息后运行接入诊断")
         add("read权限", "pass" if "read" in perms else "warn",

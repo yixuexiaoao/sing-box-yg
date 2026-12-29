@@ -411,6 +411,15 @@ def call(action, params=None, keys=keys):
 c, r = call("status")
 check(c == 200 and r["ok"] and r["data"]["api"] is None, "read allowed")
 _original_api = srv.api
+for bad_config in ({"token": " "}, {"allow": None}, {"allow": [None]}, {"perms": "read"}):
+    try:
+        A.Api(dict(conf, **bad_config))
+        check(False, "reject invalid API settings")
+    except ValueError:
+        check(True, "reject invalid API settings: " + next(iter(bad_config)))
+check(A.MUTATING == {name for name, (perm, fn) in A.ACTIONS.items() if perm in ("manage", "upgrade")}
+      and {name for name, (perm, fn) in A.ACTIONS.items() if perm is None} == {"ping"},
+      "only ping is permission-free after authentication")
 srv.api = A.Api(dict(conf, perms=[]))
 c, r = call("status")
 check(c == 200 and not r["ok"] and not srv.api.perms, "explicit empty API permissions remain disabled")
@@ -447,6 +456,20 @@ c, r = call("reset", {"items": "reality"})
 check(c == 200 and r["ok"] and "links" not in r["data"] and "changed" in r["data"], "reset result hides links without links perm")
 check(r["data"]["changed"] == {"reality": True}, "reset without links permission reports changed fields without values")
 srv.api.perms = {"read", "links", "manage"}
+check(set(r["data"]) <= {"items", "active", "rev", "changed"}, "manage-only reset has explicit response fields")
+for op in ("upgrade", "coreupgrade"):
+    c, r = call(op)
+    check(not r["ok"] and "upgrade" in r["error"], op + " requires separate local grant")
+old_status = A.ACTIONS["status"]
+def fixture_error(params):
+    raise RuntimeError("fixture-private-diagnostics")
+try:
+    A.ACTIONS["status"] = ("read", fixture_error)
+    c, r = call("status", {"items": "fixture-private-argument"})
+    check(not r["ok"] and "fixture-private" not in json.dumps(r) and "fixture-private" not in A.read(A.API_LOG),
+          "private arguments and internal diagnostics stay out of API and audit")
+finally:
+    A.ACTIONS["status"] = old_status
 log = A.api_log_read({"lines": 50})["entries"]
 check(any(e["action"] == "links" and not e["ok"] for e in log) and any(e["action"] == "trafficpurge" for e in log)
       and not any(e["action"] == "status" and e["ok"] for e in log), "audit log: denials + mutations, quiet reads skipped")
@@ -542,6 +565,10 @@ for _source in ("198.51.100.1", "198.51.100.2", "198.51.100.3"):
 check(len(_bounded.banned) == 2, "temporary ban accounting has a fixed source capacity")
 _audit_path, _audit_limit = A.API_LOG, A.API_LOG_MAX_BYTES
 A.API_LOG = os.path.join(SB, "audit-regression.log")
+A.write(A.API_LOG, json.dumps({"action": "status", "error": "fixture-private", "params": {"mode": "fixture-private"}}) + "\n")
+check("fixture-private" not in json.dumps(A.api_log_public({})) and "fixture-private" in A.read(A.API_LOG),
+      "legacy audit details remain local")
+A.write(A.API_LOG, "")
 _audit_threads = [threading.Thread(target=A.api_log, args=({"ip": "127.0.0.1", "action": "normal-audit-%d" % i, "ok": True},)) for i in range(40)]
 for _thread in _audit_threads:
     _thread.start()
@@ -646,6 +673,22 @@ open(A.SB_SCRIPT, "wb").write(b"#!/bin/bash\n# old\n")
 before_agent = open(AGENT, "rb").read()
 ver = "v99.1更新内容：\nx".encode()
 files.update({"/sb.sh": good_sb, "/sbagent.py": new_agent, "/version": ver})
+for invalid in (b"", b"not a release"):
+    files["/version"] = invalid
+    try:
+        A.do_upgrade()
+        check(False, "invalid release rejected")
+    except RuntimeError as e:
+        check("发布版本" in str(e) and open(AGENT, "rb").read() == before_agent
+              and open(A.SB_SCRIPT, "rb").read() == b"#!/bin/bash\n# old\n", "invalid release leaves files intact")
+files["/version"] = ver
+responses["/sb.sh"] = [206]
+try:
+    A.do_upgrade()
+    check(False, "partial release rejected")
+except RuntimeError as e:
+    check("完整文件" in str(e) and open(AGENT, "rb").read() == before_agent, "partial upgrade stopped before publication")
+attempts["/sb.sh"] = 0
 responses["/sb.sh"] = [503, 503, 503]
 try:
     A.do_upgrade()
@@ -664,7 +707,9 @@ files["/retry"] = b"recovered"
 responses["/retry"] = [503, 502]
 check(A.http_get(A.UPDATE_BASE + "/retry") == b"recovered" and attempts["/retry"] == 3,
       "temporary download error recovers on the third attempt")
-for label, sb, ag in (("bad script", b"not a script", new_agent),
+for label, sb, ag in (("missing agent entry point", good_sb, b'VERSION = "9.9.9"\ndef serve(): pass\n'),
+                      ("invalid agent version", good_sb, new_agent.replace(b'VERSION = "9.9.9"', b'VERSION = "invalid"')),
+                      ("bad script", b"not a script", new_agent),
                       ("script syntax error", b"#!/bin/bash\nsbrepo=x\nif then fi\n", new_agent),
                       ("agent syntax error", good_sb, b'VERSION = "9.9.9"\ndef serve(:\n')):
     files.update({"/sb.sh": sb, "/sbagent.py": ag, "/version": ver})

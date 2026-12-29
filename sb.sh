@@ -4547,9 +4547,10 @@ crontab "$sbcron" >/dev/null 2>&1
 }
 
 sbupdate_script(){
-local url=$1 target=$2 tmp
+local url=$1 target=$2 tmp status
 tmp=$(mktemp "${target%/*}/.sb.XXXXXX") || return 1
-if ! curl -q --proto-redir '=https' -fsSL --retry 2 --connect-timeout 15 --max-time 120 -o "$tmp" "$url" || [[ $(head -n 1 "$tmp") != '#!/bin/bash' ]] ||
+if ! status=$(curl -q --proto-redir '=https' -fsSL --retry 2 --connect-timeout 15 --max-time 120 -w '%{http_code}' -o "$tmp" "$url") ||
+   [[ $status != 200 && ! ( $url == file://* && $status == 000 ) ]] || [[ $(head -n 1 "$tmp") != '#!/bin/bash' ]] ||
    ! bash -n "$tmp" || ! chmod 755 "$tmp" || ! mv -f -- "$tmp" "$target"; then
     rm -f -- "$tmp"
     return 1
@@ -4603,14 +4604,22 @@ committed=1
 }
 
 sbupdate_agent(){
-local url=$1 target=$2 tmp
+local url=$1 target=$2 tmp status
 command -v python3 >/dev/null 2>&1 || return 1
 tmp=$(mktemp "${target%/*}/.sbagent.XXXXXX") || return 1
-if ! curl -q --proto-redir '=https' -fsSL --retry 2 --connect-timeout 15 --max-time 120 -o "$tmp" "$url" ||
-   ! python3 -c 'import ast, pathlib, sys
+if ! status=$(curl -q --proto-redir '=https' -fsSL --retry 2 --connect-timeout 15 --max-time 120 -w '%{http_code}' -o "$tmp" "$url") ||
+   [[ $status != 200 && ! ( $url == file://* && $status == 000 ) ]] ||
+   ! python3 -c 'import ast, pathlib, re, sys
 module = ast.parse(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-assert any(isinstance(node, ast.FunctionDef) and node.name == "main" for node in module.body)
-assert any(isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "VERSION" for target in node.targets) for node in module.body)' "$tmp" >/dev/null 2>&1 ||
+functions = {n.name for n in module.body if isinstance(n, ast.FunctionDef)}
+versions = [n.value for n in module.body if isinstance(n, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "VERSION" for t in n.targets)]
+if len(versions) != 1 or not {"main", "serve"} <= functions:
+    sys.exit(1)
+version = getattr(versions[0], "value" if sys.version_info >= (3, 8) else "s", None)
+if not isinstance(version, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", version):
+    sys.exit(1)
+compile(module, sys.argv[1], "exec")' "$tmp" >/dev/null 2>&1 ||
    ! chmod 600 "$tmp" || ! mv -f -- "$tmp" "$target"; then
 rm -f -- "$tmp"
 return 1

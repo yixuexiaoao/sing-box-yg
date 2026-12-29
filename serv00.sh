@@ -4,7 +4,23 @@ servwebcall(){
 [[ -s "$HOME/.sbyg-admin-token" ]] || return 0
 printf 'header = "Authorization: Bearer %s"\n' "$(cat "$HOME/.sbyg-admin-token")" | curl -fsS --max-time 10 --config - -X POST "https://${snb}.${USERNAME}.serv00.net/up" >/dev/null 2>&1
 }
+servnode(){
+local bin
+for bin in /usr/local/bin/node{26,24,22,20,18}; do
+if [[ -x "$bin" ]]; then
+case "$bin" in
+*/node18|*/node20) echo "提示：该 Node.js 版本已停止安全维护，建议升级至受支持的 LTS。" >&2 ;;
+esac
+echo "$bin"
+return 0
+fi
+done
+echo "未找到可用的 Node.js" >&2
+return 1
+}
 servwebinstall(){
+local nodebin
+nodebin=$(servnode) || return 1
 local adminfile="$HOME/.sbyg-admin-token" tmp had_app=0
 if [[ ! -s "$adminfile" ]]; then
 (umask 077; openssl rand -hex 32 > "$adminfile") || return 1
@@ -22,7 +38,7 @@ nohup "./$binary" run -c config.json >/dev/null 2>&1 &
 RESTART
 chmod 700 "$HOME/webrestart.sh"
 tmp=$(mktemp "$keep_path/.app.XXXXXXXX") || return 1
-if curl -fsSL --max-time 30 "$SBYG_SOURCE/app.js" -o "$tmp" && /usr/local/bin/node18 --check < "$tmp" >/dev/null 2>&1; then
+if curl -fsSL --max-time 30 "$SBYG_SOURCE/app.js" -o "$tmp" && "$nodebin" --check < "$tmp" >/dev/null 2>&1; then
 if cmp -s "$tmp" "$keep_path/app.js"; then
 rm -f "$tmp"
 return 0
@@ -1299,18 +1315,11 @@ declare -f check_port >> webport.sh
 declare -f resservsb >> webport.sh
 echo 'resallport' >> webport.sh
 chmod +x webport.sh
+nodebin=$(servnode) || return 1
 green "开始安装多功能主页，请稍等……"
 devil www del ${snb}.${USERNAME}.${hona}.net > /dev/null 2>&1
 devil www add ${USERNAME}.${hona}.net php > /dev/null 2>&1
-devil www add ${snb}.${USERNAME}.${hona}.net nodejs /usr/local/bin/node18 > /dev/null 2>&1
-ln -fs /usr/local/bin/node18 ~/bin/node > /dev/null 2>&1
-ln -fs /usr/local/bin/npm18 ~/bin/npm > /dev/null 2>&1
-mkdir -p ~/.npm-global
-npm config set prefix '~/.npm-global'
-echo 'export PATH=~/.npm-global/bin:~/bin:$PATH' >> $HOME/.bash_profile && source $HOME/.bash_profile
-rm -rf $HOME/.npmrc > /dev/null 2>&1
-cd "$keep_path"
-npm install basic-auth express dotenv axios --silent > /dev/null 2>&1
+devil www add ${snb}.${USERNAME}.${hona}.net nodejs "$nodebin" > /dev/null 2>&1 || { red "Node.js 站点创建失败"; return 1; }
 rm $HOME/domains/${snb}.${USERNAME}.${hona}.net/public_nodejs/public/index.html > /dev/null 2>&1
 devil www restart ${snb}.${USERNAME}.${hona}.net
 servwebcall || true

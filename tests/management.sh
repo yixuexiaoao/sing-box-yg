@@ -68,7 +68,8 @@ check 'deployment completion returns success' "$?" 0
 check 'fixture password omitted from output' "$(grep -c fixture-password "$fixture/result" || true)" 0
 check 'rotation cron delegates to agent' "$(grep -c 'python3 /etc/s-box/sbagent.py rotate; else' sb.sh)" 1
 # 部署 helper 在本机临时目录检查普通 app.js，并通过桩函数记录重启。
-source <(sed -n '/^servwebinstall(){/,/^}/p' serv00.sh | sed 's/\$HOME/\$fixture_home/g;s#/usr/local/bin/node18#node#g')
+servnode(){ echo node; }
+source <(sed -n '/^servwebinstall(){/,/^}/p' serv00.sh | sed 's/\$HOME/\$fixture_home/g')
 fixture_home="$fixture/home"
 keep_path="$fixture_home/nodeapp"
 mkdir -p "$keep_path"
@@ -231,10 +232,10 @@ while [[ $# -gt 0 ]]; do
 if [[ $1 == -o ]]; then output=$2; shift; fi
 shift
 done
-cp "$fixture/download.py" "$output"
+cp "$fixture/download.py" "$output" && echo 200
 }
 printf 'VERSION = "fixture-old"\ndef main():\n    pass\n' > "$fixture/agent.py"
-printf 'VERSION = "fixture-new"\ndef main():\n    pass\n' > "$fixture/download.py"
+printf 'VERSION = "9.9.9" # fixture-new\ndef serve(): pass\ndef main():\n    pass\n' > "$fixture/download.py"
 sbupdate_agent https://fixture.invalid/agent.py "$fixture/agent.py"
 check 'valid agent syntax replaces existing file' "$? $(grep -c fixture-new "$fixture/agent.py")" '0 1'
 printf 'VERSION = "fixture"\ndef main(:\n' > "$fixture/download.py"
@@ -259,6 +260,7 @@ case "$url" in
 cp "$fixture/new-agent" "$output" ;;
 *) return 22 ;;
 esac
+echo "${PAIR_STATUS:-200}"
 }
 systemctl(){
 case "$1" in
@@ -284,7 +286,9 @@ lnsb >/dev/null
 check 'invalid second download preserves both installed files' "$? $(bash "$fixture/bin/sb") $(grep -c old "$fixture/etc/sbagent.py")" '1 old 1'
 PAIR_AGENT_DOWNLOAD_FAIL=1 lnsb >/dev/null
 check 'second download failure preserves installed script' "$? $(bash "$fixture/bin/sb")" '1 old'
-printf 'VERSION = "new"\ndef main():\n    pass\n' > "$fixture/new-agent"
+printf 'VERSION = "9.9.9" # new\ndef serve(): pass\ndef main():\n    pass\n' > "$fixture/new-agent"
+PAIR_STATUS=206 lnsb >/dev/null
+check 'partial download preserves both installed files' "$? $(bash "$fixture/bin/sb") $(grep -c old "$fixture/etc/sbagent.py")" '1 old 1'
 PAIR_SCRIPT_PUBLISH_FAIL=1 lnsb >/dev/null
 check 'script publication failure restores already published agent' "$? $(bash "$fixture/bin/sb") $(grep -c old "$fixture/etc/sbagent.py")" '1 old 1'
 PAIR_RESTART_FAIL=1 lnsb >/dev/null

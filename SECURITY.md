@@ -1,5 +1,17 @@
 # 安全说明：sing-box-yg 管理 API（sbagent）
 
+## 2026-12-29 认证、审计和更新
+
+- sbagent 1.5.7 启动时拒绝空白 Token 和错误类型的 allow。旧配置缺少 perms 时仍按原默认权限处理，显式空数组保留。upgrade 仍需在 VPS 单独授权。
+- 未授予 links 时，重置响应仅保留操作项目、服务状态、参数版本和变更标记。新审计参数限定为枚举和时间范围。旧版审计文件不改写，通过 apilog 远程查询时隐藏旧参数和异常详情。
+- 脚本和代理更新检查下载状态及代码结构。远程更新还核对声明长度和脚本发布版本。这些检查不能证明发布者身份，仍须信任配置的仓库和 HTTPS 来源。内核保留 SHA-256 和本机配置检查。
+
+## 2026-12-29 Serv00 安装依赖
+
+- [GHSA-fw8c-xr5c-95f9](https://github.com/advisories/GHSA-fw8c-xr5c-95f9) 涉及 axios 1.14.1 和 0.30.4。旧安装脚本未锁定版本，无法根据仓库判断历史安装结果。新版网页只使用 Node.js 内置模块，安装和保活不再执行 npm，也不清理旧目录。
+- 请在旧站点 public_nodejs 目录核对 package-lock.json、安装记录和备份。如确认安装过上述版本，按主机失陷处理，从可信设备轮换相关密钥并重建环境。仅更新脚本不足以恢复可信状态。
+- [Node.js 18 和 20 已停止维护](https://nodejs.org/en/about/eol)。新建站点优先使用主机提供的 26、24、22，旧站点更新网页不会重新绑定运行时。管理令牌可通过进程环境、.env 中的单行 SBYG_ADMIN_TOKEN 或账号目录下的 .sbyg-admin-token 设置。
+
 ## 2026-12-20 升级下载与管理响应
 
 - sbagent 1.5.5 的远程更新源要求 HTTPS，回环地址可直接使用 HTTP 进行本机联调。下载重定向仅允许 HTTPS，官方 CDN 跳转继续可用。
@@ -87,7 +99,7 @@
 
 ### v26.11.19 公告核对
 
-- **CVE-2023-43644** 涉及旧版 sing-box 带用户认证的 SOCKS 入站。当前 VPS 默认安装选项避开了公告列出的版本，但旧版本可通过指定版本入口下载。从 v26.11.19 起，VPS 脚本和 sbagent 阻止重新安装这些旧版本。升级脚本本身不会替换已装内核。[SagerNet 公告](https://github.com/advisories/GHSA-r5hm-mp3j-285g)
+- **CVE-2023-43644** 涉及旧版 sing-box 带用户认证的 SOCKS 入站。受影响范围为低于 1.4.5，以及从 1.5.0-beta.1 到 1.5.0-rc.5 之前的版本。VPS 默认模板的 socks-out 是出站。按现行策略可指定旧版，自定义认证 SOCKS 入站请使用已修复版本。升级脚本本身不会替换已装内核。[SagerNet 公告](https://github.com/advisories/GHSA-r5hm-mp3j-285g)
 - **压缩请求资源消耗**。sbagent 先验证报文签名，再限制解压后的管理请求最多 2 MiB。远程更新脚本必须通过 `bash -n` 才能替换现有文件。[CWE-409](https://cwe.mitre.org/data/definitions/409.html)
 - **传输身份校验**。`kp.sh` 和 `SSH.yml` 接受经核验的 SSH 主机密钥。VPS 网络探测及保活工作流启用 HTTPS 证书校验。支持的 HTTP 保活端点仍以明文传输。[OpenSSH 配置手册](https://man.openbsd.org/ssh_config) · [curl TLS 校验](https://curl.se/libcurl/c/CURLOPT_SSL_VERIFYPEER.html)
 
